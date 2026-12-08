@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "orca-local": {
+      "command": "node",
+      "args": ["/path/to/orca-mcp/dist/index.js"]
+    }
+  }
+}

@@ -1,0 +1,5 @@
+/dist/
+/node_modules/
+/todo.md
+/mcp.config.json
+.DS_Store
