@@ -18,8 +18,29 @@ Orca Local MCP is a local stdio [Model Context Protocol](https://modelcontextpro
 
 - macOS or Linux.
 - Node.js 22.12.0 or newer.
-- Orca CLI installed locally, either at `/usr/local/bin/orca`, at `/opt/homebrew/bin/orca`, or via `ORCA_MCP_ORCA_BIN`.
+- Orca CLI installed locally.
 - Passwordless `ssh <host>` in `~/.ssh/config` if you want direct `orca_exec` and file access on paired remote hosts.
+
+For a nonstandard installation, set `ORCA_MCP_ORCA_BIN` to the absolute path of the executable. The server uses that path exclusively.
+
+```sh
+ORCA_MCP_ORCA_BIN=/opt/orca-custom/bin/orca node dist/index.js
+```
+
+If `ORCA_MCP_ORCA_BIN` is unset, the server uses the first executable it finds in the order below. The `~` paths use `ORCA_MCP_HOME` if you set it.
+
+### macOS
+
+1. `/usr/local/bin/orca`
+2. `/opt/homebrew/bin/orca`
+3. `/Applications/Orca.app/Contents/Resources/bin/orca`
+4. `~/.local/bin/orca`
+
+### Linux
+
+1. `/usr/local/bin/orca-ide`
+2. `/usr/bin/orca-ide`
+3. `~/.local/bin/orca`
 
 ## Quickstart
 
@@ -97,7 +118,7 @@ This server targets personal, trusted developer machines where per-command modal
 | `ORCA_MCP_PUBLIC_URL` | Required in HTTP mode. Public `https://` base URL (or loopback for local tests) advertised in OAuth metadata. |
 | `ORCA_MCP_OWNER_PASSPHRASE` | Required in HTTP mode (minimum 16 characters). Protects the single-owner OAuth 2.1 approval page. |
 | `ORCA_MCP_BEARER_TOKEN` | Optional static Bearer token for non-interactive HTTP clients or CLI checks. |
-| `ORCA_MCP_ORCA_BIN` | Absolute path to the `orca` CLI binary. Auto-detected on macOS and Linux (including `~/.local/bin/orca`) when omitted. |
+| `ORCA_MCP_ORCA_BIN` | Absolute path to the Orca CLI executable. If unset, the server uses the platform search order in [Requirements](#requirements). |
 | `ORCA_MCP_HOME` | Absolute home directory override passed to child processes. |
 | `ORCA_MCP_PROFILE` | Absolute `ORCA_USER_DATA_PATH` override for custom Orca profiles. |
 | `ORCA_MCP_STATE_DIR` | Directory for persisted Bot request and OAuth records. Defaults to `~/.local/state/orca-mcp`. |
