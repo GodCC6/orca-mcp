@@ -15,6 +15,7 @@ const failure = code => {
   process.exitCode = 1;
 };
 const config = JSON.parse(readFileSync(fixture('scenario.json'), 'utf8'));
+const unrelatedReply = config.scenario === 'unrelated' || config.scenario === 'cancel_wait';
 const botSessionId = environment === 'remote-host' ? 'remote-bot-session-1' : 'bot-session-1';
 const historyFileFor = sessionId => fixture('bot-history-' + environment + '-' + sessionId + '.json');
 const readBotHistory = sessionId => existsSync(historyFileFor(sessionId)) ? JSON.parse(readFileSync(historyFileFor(sessionId), 'utf8')) : [];
@@ -141,7 +142,12 @@ if (argv[0] === '--version') {
   });
 } else if (command === 'agent wait') {
   const reqId = argv[2];
-  if (config.scenario === 'unrelated') {
+  if (config.scenario === 'cancel_wait') {
+    const wait = new Promise(resolve => setTimeout(resolve, Number(flag('timeout')) * 1_000));
+    writeFileSync(fixture('waiting-' + reqId), '');
+    await wait;
+  }
+  if (unrelatedReply) {
     success({ requestId: reqId, status: 'timeout' });
     process.exitCode = 2;
   } else if (reqId.startsWith('agent_req_')) {
@@ -166,7 +172,7 @@ if (argv[0] === '--version') {
       const reqId = match ? match[1] : 'unknown';
       appendFileSync(fixture('sent.log'), reqId + '\n');
       const entries = readBotHistory(targetSessionId);
-      if (config.scenario === 'unrelated') {
+      if (unrelatedReply) {
         entries.push({ kind: 'message', role: 'user', text: 'Subject: unrelated' });
         entries.push({ kind: 'message', role: 'assistant', text: 'Other conversation' });
       } else {

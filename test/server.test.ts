@@ -2,13 +2,17 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, test } from 'vitest';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { configFromEnvironment } from '../src/orca.js';
 import { createServer } from '../src/server.js';
+
+const botWaitMs = 5_000;
+const botTestTimeout = 10_000;
 
 let home: string;
 let worktree: string;
@@ -144,36 +148,61 @@ test('recovers a lost Bot receipt after restart and surfaces deterministic rejec
   expect(errorOf(await call('orca_bot_wait', { requestId: failedId })).code).toBe('request_not_found');
 });
 
-test('supports optional subject, auth keywords in subject, pending questions, timeout, and cancellation', async () => {
-  const shutdown = new AbortController();
-  const { call } = await connect(shutdown.signal);
+test.for([
+  { name: 'an omitted subject', input: { message: 'Reply without subject.' } },
+  {
+    name: 'auth keywords in the subject',
+    input: {
+      subject: 'Fix --header Authorization: Bearer bug',
+      message: 'Inspect --api-key handling.',
+    },
+  },
+])('Bot send replies with $name', { timeout: botTestTimeout }, async ({ input }, { signal }) => {
+  const { call } = await connect(signal);
+  const reply = await call('orca_bot_send', { botId: 'fixture', ...input, waitMs: botWaitMs });
+  expect(reply.structuredContent).toMatchObject({ state: 'replied', text: 'Fixture reply' });
+});
 
-  const noSubject = await call('orca_bot_send', {
-    botId: 'fixture',
-    message: 'Reply without subject.',
-    waitMs: 5_000,
-  });
-  expect(noSubject.structuredContent).toMatchObject({ state: 'replied', text: 'Fixture reply' });
-
-  const authSubject = await call('orca_bot_send', {
-    botId: 'fixture',
-    subject: 'Fix --header Authorization: Bearer bug',
-    message: 'Inspect --api-key handling.',
-    waitMs: 5_000,
-  });
-  expect(authSubject.structuredContent).toMatchObject({ state: 'replied', text: 'Fixture reply' });
-
+test('Bot wait returns a pending question', { timeout: botTestTimeout }, async ({ signal }) => {
   await scenario('pending');
-  const pendingId = randomUUID();
-  await call('orca_bot_send', { requestId: pendingId, botId: 'fixture-bot', message: 'Ask for input.' });
-  expect((await call('orca_bot_wait', { requestId: pendingId })).structuredContent)
-    .toMatchObject({ requestId: pendingId, state: 'needs_you', text: 'Choose a color.' });
+  const { call } = await connect(signal);
+  const requestId = randomUUID();
+  const sent = await call('orca_bot_send', { requestId, botId: 'fixture-bot', message: 'Ask for input.' });
+  expect(sent.structuredContent).toMatchObject({ requestId, state: 'accepted' });
+  const result = await call('orca_bot_wait', { requestId, waitMs: botWaitMs });
+  expect(result.structuredContent).toMatchObject({ requestId, state: 'needs_you', text: 'Choose a color.' });
+});
 
+test('Bot wait times out without a matching reply', { timeout: botTestTimeout }, async ({ signal }) => {
   await scenario('unrelated');
-  const cancelId = randomUUID();
-  await call('orca_bot_send', { requestId: cancelId, botId: 'fixture-bot', message: 'Wait then abort.' });
-  setTimeout(() => shutdown.abort(), 150);
-  expect(errorOf(await call('orca_bot_wait', { requestId: cancelId, waitMs: 5_000 })).code).toBe('cancelled');
+  const { call } = await connect(signal);
+  const requestId = randomUUID();
+  const sent = await call('orca_bot_send', { requestId, botId: 'fixture-bot', message: 'Wait for a reply.' });
+  expect(sent.structuredContent).toMatchObject({ requestId, state: 'accepted' });
+  const result = await call('orca_bot_wait', { requestId, waitMs: 1_000 });
+  expect(result.structuredContent).toMatchObject({ requestId, state: 'timeout' });
+});
+
+test('Bot wait returns cancelled while the fixture is in agent wait', { timeout: botTestTimeout }, async ({ signal }) => {
+  await scenario('cancel_wait');
+  const shutdown = new AbortController();
+  const { call } = await connect(AbortSignal.any([signal, shutdown.signal]));
+  const requestId = randomUUID();
+  const sent = await call('orca_bot_send', { requestId, botId: 'fixture-bot', message: 'Wait then abort.' });
+  expect(sent.structuredContent).toMatchObject({ requestId, state: 'accepted' });
+
+  const ready = join(home, 'waiting-agent_req_' + requestId);
+  try {
+    const [result] = await Promise.all([
+      call('orca_bot_wait', { requestId, waitMs: botWaitMs }),
+      vi.waitFor(() => {
+        expect(existsSync(ready), 'Bot cancellation fixture did not enter agent wait').toBe(true);
+      }, { timeout: 4_000 }).then(() => shutdown.abort()),
+    ]);
+    expect(errorOf(result).code).toBe('cancelled');
+  } finally {
+    shutdown.abort();
+  }
 });
 
 test('discovers capabilities, manages worktrees, and filters agent sessions with totalCount', async () => {
