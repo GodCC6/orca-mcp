@@ -86,6 +86,12 @@ This repository includes a short routing skill at [`skills/orca-workflow/SKILL.m
 - Discover local and paired remote hosts dynamically with `orca_bots` instead of hardcoding hostnames.
 - Check Bot and repository state read-only before waking a Bot or starting a coding agent.
 
+### Automatic tool selection in the Gemini web app and Gemini for Mac
+
+Tests with Orca MCP 0.3.0 on 2026-12-09 showed the same limitation in both clients. Even with the remote server connected, Gemini can load `orca-workflow` automatically and skip the Orca tools. For example, it may answer a question about open pull requests from memory.
+
+To use Orca, invoke the `orca-workflow` skill directly in your chat prompt.
+
 ## Security and trust model
 
 In stdio mode, a trusted local MCP client starts Orca MCP and exchanges messages over the process's standard input and output. The MCP connection stays on the local machine.
