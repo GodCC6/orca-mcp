@@ -6,7 +6,7 @@ import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import packageMetadata from '../package.json' with { type: 'json' };
 import { ToolError } from './execution.js';
-import { OwnerOAuthProvider } from './oauth.js';
+import { ORCA_SCOPE, OwnerOAuthProvider } from './oauth.js';
 import type { Config } from './orca.js';
 import { createServer } from './server.js';
 
@@ -96,6 +96,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
   const mcpUrl = new URL('/mcp', issuerUrl);
   const provider = new OwnerOAuthProvider({
     stateDir: config.stateDir,
+    resource: mcpUrl,
     ownerPassphrase: httpConfig.ownerPassphrase,
     staticBearerToken: httpConfig.staticBearerToken,
     staticClient: httpConfig.staticClient,
@@ -114,7 +115,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
     provider,
     issuerUrl,
     resourceServerUrl: mcpUrl,
-    scopesSupported: ['orca'],
+    scopesSupported: [ORCA_SCOPE],
     resourceName: 'Orca MCP',
     clientRegistrationOptions: { clientSecretExpirySeconds: 0 },
   }));
@@ -123,7 +124,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
     res.json({
       resource: mcpUrl.href,
       authorization_servers: [issuerUrl.href],
-      scopes_supported: ['orca'],
+      scopes_supported: [ORCA_SCOPE],
       resource_name: 'Orca MCP',
     });
   });
@@ -134,6 +135,8 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
 
   const bearerAuth = requireBearerAuth({
     verifier: provider,
+    expectedResource: mcpUrl,
+    requiredScopes: [ORCA_SCOPE],
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl),
   });
 

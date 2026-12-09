@@ -24,6 +24,7 @@ function existingState() {
     clientId: CLIENT.client_id,
     scopes: ['orca'],
     resource: RESOURCE,
+    grantVersion: 1,
     expiresAt: Math.floor(Date.now() / 1000) + 3600,
   };
   return {
@@ -92,7 +93,7 @@ describe('OAuth state file', () => {
   async function bootServer() {
     server = await startHttpServer(
       { home: stateDir, stateDir, orcaBin: undefined, env: { HOME: stateDir, USER: 'tester', PATH: '/usr/bin:/bin', TMPDIR: tmpdir() } },
-      { host: '127.0.0.1', port: 0, publicUrl: new URL('http://127.0.0.1'), ownerPassphrase: OWNER_PASSPHRASE },
+      { host: '127.0.0.1', port: 0, publicUrl: new URL('/', RESOURCE), ownerPassphrase: OWNER_PASSPHRASE },
       new AbortController().signal,
     );
     const address = server.address();
@@ -146,7 +147,7 @@ describe('OAuth state file', () => {
     expect(registration.status).toBe(201);
     expect(JSON.parse(await readFile(storePath, 'utf8'))).toMatchObject(state);
 
-    const provider = new OwnerOAuthProvider({ stateDir, ownerPassphrase: OWNER_PASSPHRASE });
+    const provider = new OwnerOAuthProvider({ stateDir, resource: new URL(RESOURCE), ownerPassphrase: OWNER_PASSPHRASE });
     await expect(provider.verifyAccessToken(ACCESS_TOKEN)).resolves.toMatchObject({
       clientId: CLIENT.client_id,
       scopes: ['orca'],
@@ -203,7 +204,7 @@ describe('OAuth state file', () => {
     });
 
     await stopServer();
-    const restarted = new OwnerOAuthProvider({ stateDir, ownerPassphrase: OWNER_PASSPHRASE });
+    const restarted = new OwnerOAuthProvider({ stateDir, resource: new URL(RESOURCE), ownerPassphrase: OWNER_PASSPHRASE });
     for (const client of allClients) {
       await expect(restarted.clientsStore.getClient(client.client_id)).resolves.toEqual(client);
     }

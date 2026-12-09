@@ -121,7 +121,7 @@ A trusted stdio client or an authorized HTTP client can run commands and read or
 | `ORCA_MCP_PORT` | Decimal bind port from `1` to `65535`. Defaults to `8788` when unset or blank. |
 | `ORCA_MCP_PUBLIC_URL` | Required in HTTP mode. Public HTTPS origin advertised in OAuth metadata. Use an empty path or `/`. HTTP loopback origins are allowed for local tests. |
 | `ORCA_MCP_OWNER_PASSPHRASE` | Required in HTTP mode (minimum 16 characters). Protects the single-owner OAuth 2.1 approval page. |
-| `ORCA_MCP_BEARER_TOKEN` | Optional static Bearer token for non-interactive HTTP clients or CLI checks. |
+| `ORCA_MCP_BEARER_TOKEN` | Optional static bearer token with the `orca` scope for this server’s public `/mcp` resource. |
 | `ORCA_MCP_ORCA_BIN` | Absolute path to the Orca CLI executable. If unset, the server uses the platform search order in [Requirements](#requirements). |
 | `ORCA_MCP_HOME` | Absolute home directory override passed to child processes. |
 | `ORCA_MCP_PROFILE` | Absolute `ORCA_USER_DATA_PATH` override for custom Orca profiles. |
@@ -171,6 +171,14 @@ curl -fsS https://orca-mcp.example.com/.well-known/oauth-authorization-server
 - The authorization server metadata returns `https://orca-mcp.example.com/` as `issuer` and advertises `/authorize`, `/token`, and `/register` URLs on that origin.
 
 Configure your MCP client with `https://orca-mcp.example.com/mcp`. Enter the owner passphrase on the OAuth approval page only for a client you intend to authorize. Orca MCP stores OAuth state in `oauth.json` under `ORCA_MCP_STATE_DIR` with file mode `0600`.
+
+OAuth clients use the `resource` URL in protected resource metadata and the `orca` scope. Authorization defaults to those values when they are omitted. Token exchange and refresh inherit the grant resource when `resource` is omitted. Refresh inherits the approved scopes when `scope` is omitted and accepts only supported scopes from that grant.
+
+When upgrading from 0.3.0 tokens issued before resource and scope binding, authorize each connected OAuth client again once. Those records cannot establish what the owner approved. Changing the public `/mcp` URL also requires fresh approval for OAuth clients. The static bearer token configured by the operator applies to the current public `/mcp` URL.
+
+The approval endpoint counts failed passphrase checks for the owner across all pending forms in one server process. The first failure starts a five-minute window. The first four failures return `403`. A fifth failure in the window starts a 60-second cooldown. The endpoint returns `429` and a `Retry-After` header in seconds on the fifth failure and for approval submissions during the cooldown. A successful approval clears the failure count. Pending forms expire after five minutes, and you can deny a valid request during cooldown.
+
+The approval limit applies behind the HTTPS tunnel or reverse proxy regardless of the client address or forwarding headers. Retry counts and pending forms are held in memory and reset when the server restarts. Keep approval request bodies out of proxy logs.
 
 ## Development and verification
 
