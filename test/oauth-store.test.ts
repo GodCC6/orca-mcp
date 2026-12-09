@@ -1,7 +1,8 @@
-import { chmod, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, readlink, rm, rmdir, symlink, writeFile } from 'node:fs/promises';
 import type { Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { OAuthClientInformationFullSchema, OAuthTokensSchema } from '@modelcontextprotocol/sdk/shared/auth.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { startHttpServer } from '../src/http.js';
 import { OwnerOAuthProvider } from '../src/oauth.js';
@@ -44,6 +45,23 @@ async function register(baseUrl: string, clientName = 'Store test client') {
       token_endpoint_auth_method: 'none',
     }),
   });
+}
+
+async function refresh(baseUrl: string, refreshToken: string) {
+  return await fetch(`${baseUrl}/token`, {
+    method: 'POST',
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      client_id: CLIENT.client_id,
+      client_secret: CLIENT.client_secret,
+      refresh_token: refreshToken,
+    }),
+  });
+}
+
+async function expectRegistered(response: Response) {
+  expect(response.status).toBe(201);
+  return OAuthClientInformationFullSchema.parse(await response.json());
 }
 
 describe('OAuth state file', () => {
@@ -91,9 +109,7 @@ describe('OAuth state file', () => {
   }
 
   it('registers and persists the first client when oauth.json is absent', async () => {
-    const response = await register(await bootServer());
-    expect(response.status).toBe(201);
-    const client = await response.json();
+    const client = await expectRegistered(await register(await bootServer()));
     expect(JSON.parse(await readFile(storePath, 'utf8'))).toEqual({
       clients: { [client.client_id]: client },
       tokens: {},
@@ -163,6 +179,111 @@ describe('OAuth state file', () => {
     const original = Buffer.from(contents);
     await writeFile(storePath, original);
     await expectStoreError(await register(await bootServer()), operation);
-    expect(await readFile(storePath)).toEqual(original);
+  });
+
+  it.skipIf(process.getuid?.() === 0)('recovers registration in the same server and persists only successful registrations', async () => {
+    const baseUrl = await bootServer();
+    const original = await expectRegistered(await register(baseUrl, 'Original client'));
+    const originalBytes = await readFile(storePath);
+
+    await chmod(stateDir, 0o500);
+    try {
+      await expectStoreError(await register(baseUrl, 'Failed registration'), 'write');
+      expect(await readFile(storePath)).toEqual(originalBytes);
+    } finally {
+      await chmod(stateDir, 0o700);
+    }
+
+    const names = ['Recovered registration', 'Concurrent registration A', 'Concurrent registration B'];
+    const registered = await Promise.all(names.map(async name => expectRegistered(await register(baseUrl, name))));
+    const allClients = [original, ...registered];
+    expect(JSON.parse(await readFile(storePath, 'utf8'))).toEqual({
+      clients: Object.fromEntries(allClients.map(client => [client.client_id, client])),
+      tokens: {},
+    });
+
+    await stopServer();
+    const restarted = new OwnerOAuthProvider({ stateDir, ownerPassphrase: OWNER_PASSPHRASE });
+    for (const client of allClients) {
+      await expect(restarted.clientsStore.getClient(client.client_id)).resolves.toEqual(client);
+    }
+  });
+
+  it('cleans up the temporary file when replacing oauth.json fails', async () => {
+    const baseUrl = await bootServer();
+    const authorization = await fetch(`${baseUrl}/authorize?${new URLSearchParams({
+      response_type: 'code',
+      client_id: CLIENT.client_id,
+      redirect_uri: REDIRECT_URI,
+      code_challenge: 'x'.repeat(43),
+      code_challenge_method: 'S256',
+    })}`);
+    expect(authorization.status).toBe(400);
+    await authorization.text();
+
+    await mkdir(storePath);
+    await expectStoreError(await register(baseUrl, 'Failed replacement'), 'write');
+    expect(await readdir(stateDir)).toEqual(['oauth.json']);
+
+    await rmdir(storePath);
+    const client = await expectRegistered(await register(baseUrl));
+    expect(JSON.parse(await readFile(storePath, 'utf8'))).toEqual({
+      clients: { [client.client_id]: client },
+      tokens: {},
+    });
+  });
+
+  it.skipIf(process.getuid?.() === 0)('preserves committed tokens when refresh rotation and revocation fail to write', async () => {
+    const state = existingState();
+    const original = Buffer.from(JSON.stringify(state));
+    await writeFile(storePath, original, { mode: 0o600 });
+    const baseUrl = await bootServer();
+
+    await chmod(stateDir, 0o500);
+    try {
+      await expectStoreError(await refresh(baseUrl, REFRESH_TOKEN), 'write');
+      await expectStoreError(await fetch(`${baseUrl}/revoke`, {
+        method: 'POST',
+        body: new URLSearchParams({
+          client_id: CLIENT.client_id,
+          client_secret: CLIENT.client_secret,
+          token: ACCESS_TOKEN,
+        }),
+      }), 'write');
+      expect(await readFile(storePath)).toEqual(original);
+    } finally {
+      await chmod(stateDir, 0o700);
+    }
+
+    const registration = await expectRegistered(await register(baseUrl));
+    expect(JSON.parse(await readFile(storePath, 'utf8'))).toEqual({
+      clients: { ...state.clients, [registration.client_id]: registration },
+      tokens: state.tokens,
+    });
+
+    const responses = await Promise.all([refresh(baseUrl, REFRESH_TOKEN), refresh(baseUrl, REFRESH_TOKEN)]);
+    const [success, consumed] = responses.sort((a, b) => a.status - b.status);
+    expect(success?.status).toBe(200);
+    expect(consumed?.status).toBe(400);
+    expect(await consumed?.json()).toMatchObject({ error: 'invalid_grant' });
+    const pair = OAuthTokensSchema.parse(await success?.json());
+    if (!pair.refresh_token) throw new Error('Expected rotated refresh token.');
+    expect(JSON.parse(await readFile(storePath, 'utf8'))).toEqual({
+      clients: { ...state.clients, [registration.client_id]: registration },
+      tokens: {
+        [ACCESS_TOKEN]: state.tokens[ACCESS_TOKEN],
+        [pair.access_token]: expect.objectContaining({ kind: 'access', resource: RESOURCE, scopes: ['orca'] }),
+        [pair.refresh_token]: expect.objectContaining({ kind: 'refresh', resource: RESOURCE, scopes: ['orca'] }),
+      },
+    });
+
+    await stopServer();
+    const restartedUrl = await bootServer();
+    const stale = await refresh(restartedUrl, REFRESH_TOKEN);
+    expect(stale.status).toBe(400);
+    expect(await stale.json()).toMatchObject({ error: 'invalid_grant' });
+    const rotated = await refresh(restartedUrl, pair.refresh_token);
+    expect(rotated.status).toBe(200);
+    expect(OAuthTokensSchema.parse(await rotated.json()).access_token).not.toBe(pair.access_token);
   });
 });

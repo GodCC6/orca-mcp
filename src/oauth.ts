@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmod, lstat, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
 import { InvalidGrantError, InvalidTokenError, ServerError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthorizationParams, OAuthServerProvider } from '@modelcontextprotocol/sdk/server/auth/provider.js';
@@ -212,22 +212,12 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     if (!this.loadPromise) {
       this.loadPromise = (async () => {
         this.state = await readOAuthState(this.storePath);
-        this.pruneExpiredTokens();
         this.loaded = true;
       })().finally(() => {
         this.loadPromise = undefined;
       });
     }
     await this.loadPromise;
-  }
-
-  private pruneExpiredTokens(): void {
-    const now = Math.floor(Date.now() / 1000);
-    for (const [token, record] of Object.entries(this.state.tokens)) {
-      if (record.expiresAt <= now) {
-        delete this.state.tokens[token];
-      }
-    }
   }
 
   private pruneEphemeral(): void {
@@ -240,18 +230,43 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     }
   }
 
-  private async persist(): Promise<void> {
-    this.pruneExpiredTokens();
-    const payload = JSON.stringify(this.state, null, 2);
-    const dir = join(this.storePath, '..');
-    const tmpPath = `${this.storePath}.${randomBytes(6).toString('hex')}.tmp`;
-    this.writeChain = this.writeChain.then(async () => {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
-      await chmod(tmpPath, 0o600);
-      await rename(tmpPath, this.storePath);
+  private enqueueMutation<T>(mutate: () => Promise<T>): Promise<T> {
+    const operation = this.writeChain.then(async () => {
+      await this.ensureLoaded();
+      return await mutate();
     });
-    await this.writeChain;
+    this.writeChain = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  private async commitState(state: PersistedOAuthState): Promise<void> {
+    const now = Math.floor(Date.now() / 1000);
+    const snapshot = {
+      clients: state.clients,
+      tokens: Object.fromEntries(Object.entries(state.tokens).filter(([, token]) => token.expiresAt > now)),
+    };
+    const payload = JSON.stringify(snapshot, null, 2);
+    const tmpPath = `${this.storePath}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+      await mkdir(dirname(this.storePath), { recursive: true, mode: 0o700 });
+      const file = await open(tmpPath, 'wx', 0o600);
+      try {
+        try {
+          await file.chmod(0o600);
+          await file.writeFile(payload, 'utf8');
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await rename(tmpPath, this.storePath);
+      } catch (error) {
+        await rm(tmpPath, { force: true }).catch(() => {});
+        throw error;
+      }
+    } catch {
+      throw new ServerError('Could not write OAuth state file oauth.json.');
+    }
+    this.state = snapshot;
   }
 
   get clientsStore(): OAuthRegisteredClientsStore {
@@ -263,18 +278,16 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
         }
         return this.state.clients[clientId];
       },
-      registerClient: async (clientMetadata) => {
-        await this.ensureLoaded();
+      registerClient: clientMetadata => this.enqueueMutation(async () => {
         const clientId = `orca_${randomBytes(16).toString('hex')}`;
         const full: OAuthClientInformationFull = {
           ...clientMetadata,
           client_id: clientId,
           client_id_issued_at: Math.floor(Date.now() / 1000),
         };
-        this.state.clients[clientId] = full;
-        await this.persist();
+        await this.commitState({ ...this.state, clients: { ...this.state.clients, [clientId]: full } });
         return full;
-      },
+      }),
     };
   }
 
@@ -382,17 +395,19 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     redirectUri?: string,
     resource?: URL,
   ): Promise<OAuthTokens> {
-    await this.ensureLoaded();
-    this.pruneEphemeral();
-    const record = this.authCodes.get(authorizationCode);
-    if (!record || record.clientId !== client.client_id) {
-      throw new InvalidGrantError('Invalid or expired authorization code.');
-    }
-    if (redirectUri && record.redirectUri !== redirectUri) {
-      throw new InvalidGrantError('Redirect URI mismatch.');
-    }
-    this.authCodes.delete(authorizationCode);
-    return await this.issueTokenPair(client.client_id, record.scopes, resource ?? record.resource);
+    return await this.enqueueMutation(async () => {
+      this.pruneEphemeral();
+      const record = this.authCodes.get(authorizationCode);
+      if (!record || record.clientId !== client.client_id) {
+        throw new InvalidGrantError('Invalid or expired authorization code.');
+      }
+      if (redirectUri && record.redirectUri !== redirectUri) {
+        throw new InvalidGrantError('Redirect URI mismatch.');
+      }
+      const tokens = await this.issueTokenPair(client.client_id, record.scopes, resource ?? record.resource);
+      this.authCodes.delete(authorizationCode);
+      return tokens;
+    });
   }
 
   async exchangeRefreshToken(
@@ -401,25 +416,32 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     scopes?: string[],
     resource?: URL,
   ): Promise<OAuthTokens> {
-    await this.ensureLoaded();
-    this.pruneExpiredTokens();
-    const stored = this.state.tokens[refreshToken];
-    if (!stored || stored.kind !== 'refresh' || stored.clientId !== client.client_id) {
-      throw new InvalidGrantError('Invalid or expired refresh token.');
-    }
-    delete this.state.tokens[refreshToken];
-    const nextScopes = scopes?.length ? scopes : stored.scopes;
-    const nextResource = resource ?? (stored.resource ? new URL(stored.resource) : undefined);
-    return await this.issueTokenPair(client.client_id, nextScopes, nextResource);
+    return await this.enqueueMutation(async () => {
+      const stored = this.state.tokens[refreshToken];
+      if (!stored || stored.kind !== 'refresh' || stored.clientId !== client.client_id ||
+        stored.expiresAt <= Math.floor(Date.now() / 1000)) {
+        throw new InvalidGrantError('Invalid or expired refresh token.');
+      }
+      const nextScopes = scopes?.length ? scopes : stored.scopes;
+      const nextResource = resource ?? (stored.resource ? new URL(stored.resource) : undefined);
+      return await this.issueTokenPair(client.client_id, nextScopes, nextResource, refreshToken);
+    });
   }
 
-  private async issueTokenPair(clientId: string, scopes: string[], resource?: URL): Promise<OAuthTokens> {
+  private async issueTokenPair(
+    clientId: string,
+    scopes: string[],
+    resource?: URL,
+    previousRefreshToken?: string,
+  ): Promise<OAuthTokens> {
     const now = Math.floor(Date.now() / 1000);
     const accessToken = `orca_at_${randomBytes(32).toString('base64url')}`;
     const refreshToken = `orca_rt_${randomBytes(32).toString('base64url')}`;
     const resourceStr = resource?.href;
+    const tokens = { ...this.state.tokens };
+    if (previousRefreshToken !== undefined) delete tokens[previousRefreshToken];
 
-    this.state.tokens[accessToken] = {
+    tokens[accessToken] = {
       token: accessToken,
       kind: 'access',
       clientId,
@@ -427,7 +449,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       expiresAt: now + ACCESS_TOKEN_TTL_SEC,
       resource: resourceStr,
     };
-    this.state.tokens[refreshToken] = {
+    tokens[refreshToken] = {
       token: refreshToken,
       kind: 'refresh',
       clientId,
@@ -435,7 +457,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       expiresAt: now + REFRESH_TOKEN_TTL_SEC,
       resource: resourceStr,
     };
-    await this.persist();
+    await this.commitState({ ...this.state, tokens });
     return {
       access_token: accessToken,
       token_type: 'bearer',
@@ -455,9 +477,8 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       };
     }
     await this.ensureLoaded();
-    this.pruneExpiredTokens();
     const stored = this.state.tokens[token];
-    if (!stored || stored.kind !== 'access') {
+    if (!stored || stored.kind !== 'access' || stored.expiresAt <= Math.floor(Date.now() / 1000)) {
       throw new InvalidTokenError('Invalid or expired access token.');
     }
     return {
@@ -473,11 +494,12 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     client: OAuthClientInformationFull,
     request: OAuthTokenRevocationRequest,
   ): Promise<void> {
-    await this.ensureLoaded();
-    const stored = this.state.tokens[request.token];
-    if (stored && stored.clientId === client.client_id) {
-      delete this.state.tokens[request.token];
-      await this.persist();
-    }
+    await this.enqueueMutation(async () => {
+      const stored = this.state.tokens[request.token];
+      if (stored?.clientId !== client.client_id) return;
+      const tokens = { ...this.state.tokens };
+      delete tokens[request.token];
+      await this.commitState({ ...this.state, tokens });
+    });
   }
 }
