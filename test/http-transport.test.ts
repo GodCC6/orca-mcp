@@ -101,6 +101,43 @@ async function connectStdio() {
   return client;
 }
 
+test('uses the SDK normally when GET and DELETE return 405 for a synthetic session', async () => {
+  const { url } = await bootHttp();
+  const methods: Array<{ method: string; sessionId: string | null; status: number; allow: string | null }> = [];
+  const transport = new StreamableHTTPClientTransport(url, {
+    requestInit: { headers: MCP_HEADERS },
+    fetch: async (input, init) => {
+      const response = await fetch(input, init);
+      const method = init?.method;
+      if (method === 'GET' || method === 'DELETE') {
+        methods.push({
+          method,
+          sessionId: new Headers(init?.headers).get('Mcp-Session-Id'),
+          status: response.status,
+          allow: response.headers.get('Allow'),
+        });
+      }
+      return response;
+    },
+  });
+  const client = new Client(CLIENT_INFO);
+  const sdkErrors: Error[] = [];
+  client.onerror = error => sdkErrors.push(error);
+  cleanup.push(() => client.close());
+  await client.connect(transport);
+
+  const sessionId = transport.sessionId;
+  expect(sessionId).toBeTruthy();
+  const get = { method: 'GET', sessionId, status: 405, allow: 'POST' };
+  await expect.poll(() => methods).toEqual([get]);
+  expect((await client.listTools()).tools).toContainEqual(expect.objectContaining({ name: 'orca_exec' }));
+
+  await transport.terminateSession();
+  expect(methods).toEqual([get, { ...get, method: 'DELETE' }]);
+  expect(transport.sessionId).toBeUndefined();
+  expect(sdkErrors).toEqual([]);
+});
+
 test('writes byte-for-byte at 200 KiB and the tool limit over HTTP and stdio', async () => {
   const { url } = await bootHttp();
   const { client: http } = await connectHttp(url);
