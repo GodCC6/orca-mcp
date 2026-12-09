@@ -117,6 +117,14 @@ node dist/index.js
 
 The HTTP server exposes `/healthz` (unauthenticated), RFC 9728 / RFC 8414 OAuth 2.1 metadata, Dynamic Client Registration (`/register`), a single-owner approval page (`/authorize`), token exchange and refresh (`/token`, persisted to `$ORCA_MCP_STATE_DIR/oauth.json` with mode `0600`), and the stateless Streamable HTTP MCP endpoint at `/mcp`.
 
+#### Browser and native client support
+
+Use a native Streamable HTTP client and connect to `/mcp` on the origin set by `ORCA_MCP_PUBLIC_URL`. Send `Authorization: Bearer <token>` with an OAuth access token or the static token set by `ORCA_MCP_BEARER_TOKEN`.
+
+A native client can open the `/authorize` page in your browser for owner approval. The native client sends the MCP requests using the access token it obtains after approval. A web app served from another origin cannot call `/mcp` directly. The server has no setting to enable cross-origin requests to `/mcp`.
+
+The server returns `Mcp-Session-Id` during initialization. The MCP SDK's Streamable HTTP client sends it with later requests. If you implement the transport yourself, send the same session ID on tool calls and their cancellation requests so the server can match them.
+
 ## Development and verification
 
 ```sh
