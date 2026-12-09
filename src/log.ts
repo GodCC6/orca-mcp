@@ -16,8 +16,7 @@ export type RpcErrorReason =
   | 'internal_error'
   | 'protocol_error';
 
-// Codes this server raises itself. A ToolError built from an Orca envelope
-// carries an external code and is logged as unrecognized_error instead.
+// Unrecognized CLI codes can contain arbitrary strings.
 const toolErrorCodes = [
   'agent_unavailable',
   'binary_file',
@@ -42,6 +41,8 @@ const toolErrorCodes = [
   'orca_version_unavailable',
   'path_unavailable',
   'process_error',
+  'POLICY_DECISION_DENY',
+  'runtime_unavailable',
   'repository_out_of_scope',
   'request_conflict',
   'request_not_found',
@@ -70,7 +71,7 @@ export type LogEvent =
   | { event: 'tool_start'; tool: string; transport: LogTransport; requestId?: string; callId?: string }
   | {
     event: 'tool_end'; tool: string; transport: LogTransport; requestId?: string; callId?: string;
-    outcome: 'ok' | 'error'; errorCode?: ToolErrorCode; exitCode?: number; durationMs: number;
+    outcome: 'ok' | 'error'; errorCode?: ToolErrorCode; errorSource?: 'orca_cli' | 'server'; exitCode?: number; durationMs: number;
   };
 
 export function logEvent(event: LogEvent): void {

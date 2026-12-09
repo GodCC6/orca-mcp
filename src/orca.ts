@@ -3,7 +3,7 @@ import { access } from 'node:fs/promises';
 import { tmpdir, userInfo } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
-import { runCommand, ToolError } from './execution.js';
+import { OrcaCliError, runCommand, ToolError } from './execution.js';
 
 export function checkNoNul(value: string): string {
   if (value.includes('\0')) throw new ToolError('invalid_input', 'NUL is not permitted.');
@@ -131,7 +131,7 @@ export class Orca {
     if (!parsed.success) throw new ToolError('invalid_orca_response', 'Orca returned an unexpected response envelope.');
     if (!parsed.data.ok) {
       const { code, message } = parsed.data.error;
-      throw new ToolError(code, message.slice(0, 1000));
+      throw new OrcaCliError(code, message.slice(0, 1000));
     }
     if (response.exitCode === null || !(options?.exitCodes ?? [0]).includes(response.exitCode)) {
       throw new ToolError('orca_process_error', 'Orca exited with status ' + response.exitCode + '.');

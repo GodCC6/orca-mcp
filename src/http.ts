@@ -22,16 +22,7 @@ import { createServer } from './server.js';
 // two JSON escapes. Leave 1 MiB for the remaining arguments and RPC envelope.
 const MCP_BODY_LIMIT = 13 * 1024 * 1024;
 
-// Correlation ids are generated here and never taken from the caller. The maps
-// stay in memory and are never logged; only the ids they hand out are.
-type HttpTrace = { requestId: string; startedAt: number };
 type PendingCall = { callId: string; method: RpcMethod; startedAt: number; reachedHandler: boolean };
-
-const httpTraces = new WeakMap<Request, HttpTrace>();
-
-function requestKey(id: RequestId): string {
-  return typeof id === 'number' ? 'n' + id : 's' + id;
-}
 
 function httpMethodCategory(method: string | undefined): HttpMethod {
   switch (method) {
@@ -73,13 +64,15 @@ const mcpBodyError: ErrorRequestHandler = (error: unknown, _req, res, next) => {
   next(error);
 };
 
-// Anything else on /mcp still gets a protocol-shaped answer and no stack trace
-// containing request data. A dead socket gets nothing.
-const mcpFailure: ErrorRequestHandler = (_error, _req, res, _next) => {
-  if (res.headersSent || res.destroyed) return;
-  res.status(500).json({
+// Preserve HTTP parser statuses without exposing parser input in error stacks.
+const mcpFailure: ErrorRequestHandler = (error: unknown, _req, res, _next) => {
+  if (res.destroyed) return;
+  if (res.headersSent) { res.destroy(); return; }
+  const clientStatus = error instanceof Error && 'status' in error && typeof error.status === 'number'
+    && Number.isInteger(error.status) && error.status >= 400 && error.status < 500 ? error.status : undefined;
+  res.status(clientStatus ?? 500).json({
     jsonrpc: '2.0',
-    error: { code: -32603, message: 'Internal server error' },
+    error: clientStatus ? { code: -32000, message: 'Invalid HTTP request' } : { code: -32603, message: 'Internal server error' },
     id: null,
   });
 };
@@ -158,10 +151,11 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
   // Arrival runs before host validation, auth and body parsing so a request that
   // is rejected early is still visible. Exactly one terminal line follows it.
   app.use('/mcp', (req, res, next) => {
-    const trace: HttpTrace = { requestId: randomUUID(), startedAt: performance.now() };
-    httpTraces.set(req, trace);
-    res.setHeader('X-Request-Id', trace.requestId);
-    logEvent({ event: 'http_request', requestId: trace.requestId, method: httpMethodCategory(req.method) });
+    const requestId = randomUUID();
+    const startedAt = performance.now();
+    res.locals.requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+    logEvent({ event: 'http_request', requestId, method: httpMethodCategory(req.method) });
     let logged = false;
     const finish = () => {
       if (logged) return;
@@ -169,12 +163,11 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
       const completed = res.writableFinished;
       logEvent({
         event: 'http_finish',
-        requestId: trace.requestId,
+        requestId,
         outcome: completed ? 'finished' : 'disconnected',
-        // A status is reported only when it was delivered; a close before that is no status at all.
-        status: completed ? res.statusCode : null,
+        status: res.headersSent ? res.statusCode : null,
         headersSent: res.headersSent,
-        durationMs: elapsedMs(trace.startedAt),
+        durationMs: elapsedMs(startedAt),
       });
     };
     res.once('finish', finish);
@@ -237,14 +230,14 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
   app.post('/mcp', bearerAuth, express.json({ limit: MCP_BODY_LIMIT }), mcpBodyError, async (req: Request, res: Response) => {
     if (res.destroyed) return;
 
-    const requestId = httpTraces.get(req)?.requestId ?? 'unattributed';
+    const requestId: string = res.locals.requestId;
     const sessionId = req.get('Mcp-Session-Id');
     const clientId = req.auth?.clientId;
     const toolKey = (id: RequestId) => sessionId && clientId ? JSON.stringify([clientId, sessionId, id]) : undefined;
     const pendingReplies = new Set<RequestId>();
     const cancelledReplies = new Set<RequestId>();
     // One HTTP request may carry several RPCs, including a concurrent batch.
-    const pendingCalls = new Map<string, PendingCall>();
+    const pendingCalls = new Map<RequestId, PendingCall>();
     let ordinal = 0;
     const nextCallId = () => {
       ordinal += 1;
@@ -274,7 +267,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
         }
       },
       trace: id => {
-        const pending = pendingCalls.get(requestKey(id));
+        const pending = pendingCalls.get(id);
         if (pending) pending.reachedHandler = true;
         return { transport: 'http', requestId, callId: pending?.callId };
       },
@@ -288,8 +281,8 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
       const isReply = isJSONRPCErrorResponse(message) || isJSONRPCResultResponse(message);
       const replyId = isReply ? message.id : null;
       if (isReply) {
-        const pending = replyId === null || replyId === undefined ? undefined : pendingCalls.get(requestKey(replyId));
-        if (replyId !== null && replyId !== undefined) pendingCalls.delete(requestKey(replyId));
+        const pending = replyId === null || replyId === undefined ? undefined : pendingCalls.get(replyId);
+        if (replyId !== null && replyId !== undefined) pendingCalls.delete(replyId);
         // A tools/call answered without a tool_start never reached a handler, which is
         // how the SDK reports invalid arguments or an unknown tool.
         const rejected = !isJSONRPCErrorResponse(message) && pending?.method === 'tools/call' && !pending.reachedHandler;
@@ -325,7 +318,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
           pendingReplies.add(message.id);
           const method = rpcMethodCategory(message.method);
           const callId = nextCallId();
-          pendingCalls.set(requestKey(message.id), { callId, method, startedAt: performance.now(), reachedHandler: false });
+          pendingCalls.set(message.id, { callId, method, startedAt: performance.now(), reachedHandler: false });
           logEvent({ event: 'rpc_request', requestId, callId, method });
         } else if (isJSONRPCNotification(message)) {
           logEvent({ event: 'rpc_request', requestId, callId: nextCallId(), method: rpcMethodCategory(message.method) });

@@ -7,6 +7,8 @@ export class ToolError extends Error {
   }
 }
 
+export class OrcaCliError extends ToolError {}
+
 type Capture = { text: string; bytes: number; truncated: boolean };
 
 function boundedOutput(limit: number) {

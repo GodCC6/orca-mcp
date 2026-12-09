@@ -1,9 +1,10 @@
+import { randomUUID } from 'node:crypto';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult, RequestId, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import packageMetadata from '../package.json' with { type: 'json' };
 import { botInspectOutput, botInspectView, botOutput, botProgress, botRequestId, BotRequests, inspectBot, listBots } from './bots.js';
-import { ToolError } from './execution.js';
+import { OrcaCliError, ToolError } from './execution.js';
 import { execHostCommand, execOutput, listDirOutput, listHostDir, readFileOutput, readHostFile, writeFileOutput, writeHostFile } from './host.js';
 import { classifyToolError, elapsedMs, logEvent } from './log.js';
 import { checkNoNul, cliWord, environmentSchema, Orca, sessionIdSchema } from './orca.js';
@@ -82,7 +83,7 @@ export function createServer(config: Config, shutdown: AbortSignal, options: Ser
     handler: (args: z.output<z.ZodObject<I>>, signal: AbortSignal) => Promise<z.output<z.ZodObject<O>>>,
   ) {
     server.registerTool<z.ZodObject<O>, z.ZodObject<I>>(name, { description, inputSchema, outputSchema, annotations }, async (args, extra) => {
-      const trace = options.trace?.(extra.requestId) ?? { transport: 'stdio' };
+      const trace = options.trace?.(extra.requestId) ?? { transport: 'stdio', callId: randomUUID() };
       const startedAt = performance.now();
       logEvent({ event: 'tool_start', tool: name, ...trace });
       try {
@@ -92,7 +93,7 @@ export function createServer(config: Config, shutdown: AbortSignal, options: Ser
           : await handler(args, signal);
         logEvent({
           event: 'tool_end', tool: name, ...trace, outcome: 'ok',
-          exitCode: resultExitCode(result), durationMs: elapsedMs(startedAt),
+          exitCode: name === 'orca_exec' ? resultExitCode(result) : undefined, durationMs: elapsedMs(startedAt),
         });
         return success(result);
       } catch (error) {
@@ -100,7 +101,7 @@ export function createServer(config: Config, shutdown: AbortSignal, options: Ser
         const message = error instanceof ToolError ? error.message : 'The local operation failed.';
         logEvent({
           event: 'tool_end', tool: name, ...trace, outcome: 'error',
-          errorCode: classifyToolError(error), durationMs: elapsedMs(startedAt),
+          errorCode: classifyToolError(error), errorSource: error instanceof OrcaCliError ? 'orca_cli' : 'server', durationMs: elapsedMs(startedAt),
         });
         const data = { error: { code, message } };
         return { content: [{ type: 'text', text: JSON.stringify(data) }], isError: true };

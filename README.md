@@ -189,6 +189,26 @@ The approval endpoint counts failed passphrase checks for the owner across all p
 
 The approval limit applies behind the HTTPS tunnel or reverse proxy regardless of the client address or forwarding headers. Retry counts and pending forms are held in memory and reset when the server restarts. Keep approval request bodies out of proxy logs.
 
+### Diagnose a missing tool call
+
+Orca MCP writes one JSON record per diagnostic event to stderr. With launchd, read the file configured as `StandardErrorPath`. Look up the server-generated `X-Request-Id` from the HTTP response, or use the UTC timestamp and tool name if your client hides headers. For a log file named `orca-mcp.log`, this command shows all events for one request:
+
+```sh
+jq -Rc --arg id 'REQUEST_ID' 'fromjson? | select(.requestId == $id)' orca-mcp.log
+```
+
+Within a batch, use `callId` to follow one RPC. For stdio, match `tool_start` and `tool_end` by `callId` in the MCP client's stderr capture.
+
+| Log evidence | What the server observed |
+| --- | --- |
+| `http_request` followed by `http_finish` with status `401` | The request reached `/mcp` and failed bearer authentication before a tool ran. |
+| `rpc_done` with `rejected` or `error` and no `tool_start` | The SDK answered before the tool handler ran. Check the requested tool and its arguments. |
+| `tool_end` with `errorSource: "orca_cli"` | The Orca CLI returned an error. Known codes such as `POLICY_DECISION_DENY` are preserved. Unrecognized codes are grouped as `unrecognized_error`. |
+| `tool_end` for `orca_exec` with `outcome: "ok"` and a nonzero `exitCode` | The MCP tool returned the command result. The command failed even if the HTTP status was `200`. |
+| `http_finish` with `outcome: "disconnected"` | The connection closed before the HTTP response finished. Check the tool result separately before retrying a write. |
+
+An HTTP completion records what the server sent. Only the client can confirm it used the result. If there is no arrival record in the time window, check the client, tunnel and log coverage. Arguments, file contents, command output and credentials stay out of these records.
+
 ### Pre-registered OAuth clients and token revocation
 
 Configure your MCP client with the pre-registered ID, a registered redirect URI, and the secret if you set one. The client skips `/register` and still needs owner approval. Both public and confidential clients send an `S256` PKCE challenge to `/authorize` and the matching verifier to `/token`. A public client uses authentication method `none` at `/token`. A confidential client sends `client_id` and `client_secret` in the `/token` form body (`client_secret_post`).
