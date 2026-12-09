@@ -1,8 +1,13 @@
+import { randomUUID } from 'node:crypto';
 import type { Server } from 'node:http';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { hostHeaderValidation } from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import {
+  CancelledNotificationSchema, isInitializeRequest, isJSONRPCErrorResponse, isJSONRPCNotification, isJSONRPCRequest, isJSONRPCResultResponse,
+} from '@modelcontextprotocol/sdk/types.js';
+import type { RequestId } from '@modelcontextprotocol/sdk/types.js';
 import express from 'express';
 import type { ErrorRequestHandler, Request, Response } from 'express';
 import { ToolError } from './execution.js';
@@ -141,22 +146,80 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl),
   });
 
+  const runningTools = new Map<string, (reason?: string) => void>();
   app.post('/mcp', bearerAuth, express.json({ limit: MCP_BODY_LIMIT }), mcpBodyError, async (req: Request, res: Response) => {
-    const server = createServer(config, shutdown);
+    if (res.destroyed) return;
+
+    const sessionId = req.get('Mcp-Session-Id');
+    const clientId = req.auth?.clientId;
+    const toolKey = (id: RequestId) => sessionId && clientId ? JSON.stringify([clientId, sessionId, id]) : undefined;
+    const pendingReplies = new Set<RequestId>();
+    const cancelledReplies = new Set<RequestId>();
+    const server = createServer(config, shutdown, async (id, signal, run) => {
+      const key = toolKey(id);
+      if (!key || signal.aborted) return await run(signal);
+      if (runningTools.has(key)) throw new ToolError('duplicate_request', 'This request ID is already in use in this MCP session.');
+
+      const controller = new AbortController();
+      const cancel = (reason?: string) => {
+        cancelledReplies.add(id);
+        controller.abort(reason);
+      };
+      runningTools.set(key, cancel);
+      const release = () => {
+        if (runningTools.get(key) === cancel) runningTools.delete(key);
+      };
+      signal.addEventListener('abort', release, { once: true });
+      try {
+        return await run(AbortSignal.any([signal, controller.signal]));
+      } finally {
+        release();
+        signal.removeEventListener('abort', release);
+      }
+    });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       maxRequestBodySize: MCP_BODY_LIMIT,
     });
-    let closed = false;
+    const send = transport.send.bind(transport);
+    transport.send = async (message, options) => {
+      const replyId = isJSONRPCErrorResponse(message) || isJSONRPCResultResponse(message) ? message.id : null;
+      if (replyId === null || replyId === undefined) return await send(message, options);
+      if (!cancelledReplies.has(replyId)) await send(message, options);
+      pendingReplies.delete(replyId);
+      if (pendingReplies.size === 0) {
+        // The SDK cannot finish the stream while it still expects cancelled replies.
+        for (const id of cancelledReplies) transport.closeSSEStream(id);
+      }
+    };
     const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      void transport.close().catch(() => {});
+      res.removeListener('close', cleanup);
       void server.close().catch(() => {});
     };
     res.once('close', cleanup);
     try {
       await server.connect(transport);
+      if (res.destroyed) return;
+      const onMessage = transport.onmessage;
+      transport.onmessage = (message, extra) => {
+        if (isJSONRPCRequest(message)) pendingReplies.add(message.id);
+        if ('method' in message && message.method === 'initialize' && isInitializeRequest(message)) {
+          // The session ID correlates POSTs without retaining an idle SDK server.
+          res.setHeader('Mcp-Session-Id', randomUUID());
+        }
+        if (isJSONRPCNotification(message) && message.method === 'notifications/cancelled') {
+          const notification = CancelledNotificationSchema.safeParse(message);
+          if (notification.success && notification.data.params.requestId !== undefined) {
+            const key = toolKey(notification.data.params.requestId);
+            const cancel = key ? runningTools.get(key) : undefined;
+            if (cancel) {
+              cancel(notification.data.params.reason);
+              return;
+            }
+          }
+        }
+        onMessage?.(message, extra);
+      };
       await transport.handleRequest(req, res, req.body);
     } catch {
       if (!res.headersSent) {

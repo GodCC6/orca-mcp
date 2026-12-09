@@ -1,5 +1,5 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
+import type { CallToolResult, RequestId, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { botInspectOutput, botInspectView, botOutput, botProgress, botRequestId, BotRequests, inspectBot, listBots } from './bots.js';
 import { ToolError } from './execution.js';
@@ -47,7 +47,9 @@ function success(data: Record<string, unknown>): CallToolResult {
   return { structuredContent: data, content: [{ type: 'text', text: JSON.stringify(data) }] };
 }
 
-export function createServer(config: Config, shutdown: AbortSignal) {
+type RunToolRequest = <T>(id: RequestId, signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>) => Promise<T>;
+
+export function createServer(config: Config, shutdown: AbortSignal, runToolRequest?: RunToolRequest) {
   const server = new McpServer({ name: 'orca-local-mcp', version: release }, {
     instructions: 'Full host and paired-remote coding agent bridge for Orca. Use orca_exec, orca_read_file, orca_write_file, and orca_list_dir directly on local or paired remote hosts (pass environment such as "remote-host" for SSH). Use orca_bot_inspect for read-only Bot status and orca_bot_send / orca_bot_wait (waitMs <= 18000) to message Bots.',
   });
@@ -64,7 +66,11 @@ export function createServer(config: Config, shutdown: AbortSignal) {
   ) {
     server.registerTool<z.ZodObject<O>, z.ZodObject<I>>(name, { description, inputSchema, outputSchema, annotations }, async (args, extra) => {
       try {
-        return success(await handler(args, AbortSignal.any([extra.signal, shutdown])));
+        const signal = AbortSignal.any([extra.signal, shutdown]);
+        const result = runToolRequest
+          ? await runToolRequest(extra.requestId, signal, requestSignal => handler(args, requestSignal))
+          : await handler(args, signal);
+        return success(result);
       } catch (error) {
         const code = error instanceof ToolError ? error.code : 'internal_error';
         const message = error instanceof ToolError ? error.message : 'The local operation failed.';
