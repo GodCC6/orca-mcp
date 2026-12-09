@@ -40,7 +40,9 @@ Open Customize, then Connectors, then Custom, then Local MCP. Name the connector
 
 ### Connect in other stdio MCP clients
 
-Copy `mcp.config.example.json` into your client configuration and replace `/path/to/orca-mcp/dist/index.js` with your local path:
+Copy the [example configuration](./mcp.config.example.json) to `mcp.config.json`. In a checkout, use `mcp.config.example.json` at the repository root. In a project with the npm package installed, use `node_modules/orca-local-mcp/mcp.config.example.json`.
+
+Replace `/path/to/orca-mcp/dist/index.js` in `mcpServers.orca-local.args[0]` with the absolute path to the built `dist/index.js` in your checkout or the installed `node_modules/orca-local-mcp/dist/index.js`. Use the edited file for your client configuration.
 
 ```json
 {
@@ -125,11 +127,24 @@ npm test
 npm run build
 ```
 
-Validate the stdio MCP tool schemas with MCP Inspector:
+### Pack from a checkout
 
 ```sh
-npx @modelcontextprotocol/inspector --cli \
-  --config mcp.config.example.json --server orca-local \
+npm ci --ignore-scripts --include=dev
+npm pack
+```
+
+Both `npm pack` and `npm publish` run `prepack` to rebuild `dist` and check the CLI entry point. Keep lifecycle scripts enabled for both commands.
+
+To try the archive, run `npm install /absolute/path/to/archive.tgz` from another project. Replace `/absolute/path/to/archive.tgz` with the path to the archive `npm pack` created.
+
+### List tools with MCP Inspector
+
+Prepare `mcp.config.json` as described under [Connect in other stdio MCP clients](#connect-in-other-stdio-mcp-clients). Run MCP Inspector from the directory containing that file.
+
+```sh
+npx @modelcontextprotocol/inspector@2.13.0 --cli \
+  --config mcp.config.json --server orca-local \
   --method tools/list --strict --format json
 ```
 
