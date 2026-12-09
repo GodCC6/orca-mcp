@@ -1,16 +1,18 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
-import { InvalidGrantError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { InvalidGrantError, InvalidTokenError, ServerError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthorizationParams, OAuthServerProvider } from '@modelcontextprotocol/sdk/server/auth/provider.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
-import type {
-  OAuthClientInformationFull,
-  OAuthTokenRevocationRequest,
-  OAuthTokens,
+import {
+  OAuthClientInformationFullSchema,
+  type OAuthClientInformationFull,
+  type OAuthTokenRevocationRequest,
+  type OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
+import { z } from 'zod';
 
 const ACCESS_TOKEN_TTL_SEC = 24 * 60 * 60;
 const REFRESH_TOKEN_TTL_SEC = 90 * 24 * 60 * 60;
@@ -19,19 +21,56 @@ const AUTH_CODE_TTL_MS = 2 * 60 * 1000;
 const MAX_FORM_BYTES = 16 * 1024;
 const DEFAULT_SCOPES = ['orca'];
 
-type StoredToken = {
-  token: string;
-  kind: 'access' | 'refresh';
-  clientId: string;
-  scopes: string[];
-  expiresAt: number;
-  resource?: string;
-};
+const storedTokenSchema = z.object({
+  token: z.string(),
+  kind: z.enum(['access', 'refresh']),
+  clientId: z.string(),
+  scopes: z.array(z.string()),
+  expiresAt: z.number(),
+  resource: z.url().optional(),
+});
 
-type PersistedOAuthState = {
-  clients: Record<string, OAuthClientInformationFull>;
-  tokens: Record<string, StoredToken>;
-};
+const persistedOAuthStateSchema = z.object({
+  clients: z.record(z.string(), OAuthClientInformationFullSchema.loose()),
+  tokens: z.record(z.string(), storedTokenSchema),
+}).refine(({ clients, tokens }) =>
+  Object.entries(clients).every(([id, client]) => id === client.client_id) &&
+  Object.entries(tokens).every(([token, record]) => token === record.token),
+);
+
+type PersistedOAuthState = z.infer<typeof persistedOAuthStateSchema>;
+
+function isMissingFile(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+async function readOAuthState(path: string): Promise<PersistedOAuthState> {
+  let raw: Buffer;
+  try {
+    raw = await readFile(path);
+  } catch (error) {
+    if (isMissingFile(error)) {
+      try {
+        await lstat(path);
+      } catch (lookupError) {
+        if (isMissingFile(lookupError)) return { clients: {}, tokens: {} };
+      }
+    }
+    throw new ServerError('Could not read OAuth state file oauth.json.');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+  } catch {
+    throw new ServerError('Could not parse OAuth state file oauth.json.');
+  }
+  const result = persistedOAuthStateSchema.safeParse(parsed);
+  if (!result.success) {
+    throw new ServerError('Could not validate OAuth state file oauth.json.');
+  }
+  return result.data;
+}
 
 type PendingAuthorization = {
   id: string;
@@ -172,19 +211,12 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     if (this.loaded) return;
     if (!this.loadPromise) {
       this.loadPromise = (async () => {
-        try {
-          const raw = await readFile(this.storePath, 'utf8');
-          const parsed = JSON.parse(raw) as Partial<PersistedOAuthState>;
-          this.state = {
-            clients: parsed.clients && typeof parsed.clients === 'object' ? parsed.clients : {},
-            tokens: parsed.tokens && typeof parsed.tokens === 'object' ? parsed.tokens : {},
-          };
-          this.pruneExpiredTokens();
-        } catch {
-          this.state = { clients: {}, tokens: {} };
-        }
+        this.state = await readOAuthState(this.storePath);
+        this.pruneExpiredTokens();
         this.loaded = true;
-      })();
+      })().finally(() => {
+        this.loadPromise = undefined;
+      });
     }
     await this.loadPromise;
   }
