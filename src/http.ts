@@ -4,6 +4,7 @@ import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelconte
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
 import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import packageMetadata from '../package.json' with { type: 'json' };
 import { ToolError } from './execution.js';
 import { OwnerOAuthProvider } from './oauth.js';
 import type { Config } from './orca.js';
@@ -104,7 +105,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
     res.json({
       ok: true,
       service: 'orca-local-mcp',
-      version: '0.3.0',
+      version: packageMetadata.version,
       transport: 'streamable-http',
     });
   });
