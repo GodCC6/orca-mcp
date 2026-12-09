@@ -91,7 +91,7 @@ export type Config = ReturnType<typeof configFromEnvironment>;
 
 function executableCandidates(home: string): readonly string[] {
   return process.platform === 'darwin'
-    ? ['/usr/local/bin/orca', '/opt/homebrew/bin/orca', join(home, '.local', 'bin', 'orca'), '/Applications/Orca.app/Contents/Resources/bin/orca']
+    ? ['/usr/local/bin/orca', '/opt/homebrew/bin/orca', '/Applications/Orca.app/Contents/Resources/bin/orca', join(home, '.local', 'bin', 'orca')]
     : ['/usr/local/bin/orca-ide', '/usr/bin/orca-ide', join(home, '.local', 'bin', 'orca')];
 }
 
