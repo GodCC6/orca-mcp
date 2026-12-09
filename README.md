@@ -116,8 +116,8 @@ This server targets personal, trusted developer machines where per-command modal
 | --- | --- |
 | `ORCA_MCP_TRANSPORT` | Transport mode: `stdio` (default) or `http` (Streamable HTTP at `/mcp` with built-in OAuth 2.1). |
 | `ORCA_MCP_HOST` | Bind host for HTTP mode. Defaults to `127.0.0.1`. |
-| `ORCA_MCP_PORT` | Bind port for HTTP mode. Defaults to `8788`. |
-| `ORCA_MCP_PUBLIC_URL` | Required in HTTP mode. Public `https://` base URL (or loopback for local tests) advertised in OAuth metadata. |
+| `ORCA_MCP_PORT` | Decimal bind port from `1` to `65535`. Defaults to `8788` when unset or blank. |
+| `ORCA_MCP_PUBLIC_URL` | Required in HTTP mode. Public HTTPS origin advertised in OAuth metadata. Use an empty path or `/`. HTTP loopback origins are allowed for local tests. |
 | `ORCA_MCP_OWNER_PASSPHRASE` | Required in HTTP mode (minimum 16 characters). Protects the single-owner OAuth 2.1 approval page. |
 | `ORCA_MCP_BEARER_TOKEN` | Optional static Bearer token for non-interactive HTTP clients or CLI checks. |
 | `ORCA_MCP_ORCA_BIN` | Absolute path to the Orca CLI executable. If unset, the server uses the platform search order in [Requirements](#requirements). |
@@ -127,7 +127,7 @@ This server targets personal, trusted developer machines where per-command modal
 
 ### Remote Streamable HTTP mode (always-on host)
 
-Run the server on an always-on macOS or Linux host behind an HTTPS tunnel or reverse proxy (such as Cloudflare Tunnel or Caddy) so mobile and desktop MCP clients share one endpoint:
+Run Orca MCP on an always-on macOS or Linux host behind an HTTPS tunnel or reverse proxy. Set `ORCA_MCP_PUBLIC_URL` to the public origin. Forward requests from the root of that origin to the loopback listener and preserve their paths.
 
 ```sh
 ORCA_MCP_TRANSPORT=http \
@@ -136,6 +136,14 @@ ORCA_MCP_PORT=8788 \
 ORCA_MCP_PUBLIC_URL=https://orca-mcp.example.com \
 ORCA_MCP_OWNER_PASSPHRASE='replace-with-long-random-passphrase' \
 node dist/index.js
+```
+
+This Caddyfile forwards the entire public origin to the loopback listener. Configure MCP clients to use `https://orca-mcp.example.com/mcp`.
+
+```caddyfile
+orca-mcp.example.com {
+	reverse_proxy 127.0.0.1:8788
+}
 ```
 
 The HTTP server exposes `/healthz` (unauthenticated), RFC 9728 / RFC 8414 OAuth 2.1 metadata, Dynamic Client Registration (`/register`), a single-owner approval page (`/authorize`), token exchange and refresh (`/token`, persisted to `$ORCA_MCP_STATE_DIR/oauth.json` with mode `0600`), and the stateless Streamable HTTP MCP endpoint at `/mcp`.

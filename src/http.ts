@@ -35,9 +35,9 @@ export type HttpConfig = {
 export function httpConfigFromEnvironment(env: NodeJS.ProcessEnv = process.env): HttpConfig {
   const host = env.ORCA_MCP_HOST?.trim() || '127.0.0.1';
   const rawPort = env.ORCA_MCP_PORT?.trim() || '8788';
-  const port = Number.parseInt(rawPort, 10);
+  const port = /^[0-9]+$/.test(rawPort) ? Number(rawPort) : NaN;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new ToolError('invalid_config', 'ORCA_MCP_PORT must be an integer between 1 and 65535.');
+    throw new ToolError('invalid_config', 'ORCA_MCP_PORT must be a decimal integer between 1 and 65535.');
   }
 
   const rawPublicUrl = env.ORCA_MCP_PUBLIC_URL?.trim();
@@ -53,6 +53,9 @@ export function httpConfigFromEnvironment(env: NodeJS.ProcessEnv = process.env):
   const isLoopback = publicUrl.hostname === '127.0.0.1' || publicUrl.hostname === 'localhost';
   if (publicUrl.protocol !== 'https:' && !isLoopback) {
     throw new ToolError('invalid_config', 'ORCA_MCP_PUBLIC_URL must use https:// for non-localhost hosts.');
+  }
+  if (publicUrl.pathname && publicUrl.pathname !== '/') {
+    throw new ToolError('invalid_config', 'ORCA_MCP_PUBLIC_URL must use the root path (/).');
   }
   if (publicUrl.search || publicUrl.hash) {
     throw new ToolError('invalid_config', 'ORCA_MCP_PUBLIC_URL must not contain query or hash parameters.');
@@ -189,9 +192,13 @@ export async function startHttpServer(
 ): Promise<Server> {
   const { app } = createHttpApp(config, httpConfig, shutdown);
   return await new Promise<Server>((resolve, reject) => {
-    const server = app.listen(httpConfig.port, httpConfig.host, () => {
+    const { host, port } = httpConfig;
+    const server = app.listen(port, host, (error?: NodeJS.ErrnoException) => {
+      if (error) {
+        reject(new ToolError('http_bind_failed', `Orca MCP failed to bind ${host}:${port} (${error.code ?? error.message}).`));
+        return;
+      }
       resolve(server);
     });
-    server.once('error', reject);
   });
 }
