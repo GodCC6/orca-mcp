@@ -96,6 +96,9 @@ This server targets personal, trusted developer machines where per-command modal
 | `ORCA_MCP_PORT` | Bind port for HTTP mode. Defaults to `8788`. |
 | `ORCA_MCP_PUBLIC_URL` | Required in HTTP mode. Public `https://` base URL (or loopback for local tests) advertised in OAuth metadata. |
 | `ORCA_MCP_OWNER_PASSPHRASE` | Required in HTTP mode (minimum 16 characters). Protects the single-owner OAuth 2.1 approval page. |
+| `ORCA_MCP_OAUTH_CLIENT_ID` | Set a non-empty ID to enable one pre-registered OAuth client in HTTP mode. |
+| `ORCA_MCP_OAUTH_CLIENT_SECRET` | Set a secret for a confidential client using `client_secret_post`. Leave it unset for a public client. |
+| `ORCA_MCP_OAUTH_REDIRECT_URIS` | Comma-separated callback URLs, such as `https://client.example.com/callback, https://client.example.com/alternate`. The server trims whitespace and skips empty entries. Register at least one URI so the server can validate the callback and return the authorization code. |
 | `ORCA_MCP_BEARER_TOKEN` | Optional static bearer token with the `orca` scope for this server’s public `/mcp` resource. |
 | `ORCA_MCP_ORCA_BIN` | Absolute path to the `orca` CLI binary. Auto-detected on macOS and Linux (including `~/.local/bin/orca`) when omitted. |
 | `ORCA_MCP_HOME` | Absolute home directory override passed to child processes. |
@@ -124,6 +127,14 @@ Clients with tokens issued before resource and scope binding was enforced must s
 The approval endpoint counts failed passphrase checks for the owner across all pending forms in one server process. The first failure starts a five-minute window. The first four failures return `403`. A fifth failure in the window starts a 60-second cooldown. The endpoint returns `429` and a `Retry-After` header in seconds on the fifth failure and for approval submissions during the cooldown. A successful approval clears the failure count. Pending forms expire after five minutes, and you can deny a valid request during cooldown.
 
 The approval limit applies behind the HTTPS tunnel or reverse proxy regardless of the client address or forwarding headers. Retry counts and pending forms are held in memory and reset when the server restarts. Keep approval request bodies out of proxy logs.
+
+### Pre-registered OAuth clients and token revocation
+
+Configure your MCP client with the pre-registered ID, a registered redirect URI, and the secret if you set one. The client skips `/register` and still needs owner approval. Both public and confidential clients send an `S256` PKCE challenge to `/authorize` and the matching verifier to `/token`. A public client uses authentication method `none` at `/token`. A confidential client sends `client_id` and `client_secret` in the `/token` form body (`client_secret_post`).
+
+`ORCA_MCP_BEARER_TOKEN` configures a separate credential. Send it directly to `/mcp` as `Authorization: Bearer <static-bearer-token>` without OAuth approval or token exchange.
+
+Read `revocation_endpoint` in `/.well-known/oauth-authorization-server` to discover `/revoke`. Send a form-encoded `POST` with `token` and `client_id`. Include `client_secret` in the form for a confidential client. The server revokes only the submitted OAuth token issued to that client. A revoked access token gets `401` at `/mcp`. A revoked refresh token can no longer be exchanged at `/token`.
 
 ## Development and verification
 
