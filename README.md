@@ -96,7 +96,7 @@ This server targets personal, trusted developer machines where per-command modal
 | `ORCA_MCP_PORT` | Bind port for HTTP mode. Defaults to `8788`. |
 | `ORCA_MCP_PUBLIC_URL` | Required in HTTP mode. Public `https://` base URL (or loopback for local tests) advertised in OAuth metadata. |
 | `ORCA_MCP_OWNER_PASSPHRASE` | Required in HTTP mode (minimum 16 characters). Protects the single-owner OAuth 2.1 approval page. |
-| `ORCA_MCP_BEARER_TOKEN` | Optional static Bearer token for non-interactive HTTP clients or CLI checks. |
+| `ORCA_MCP_BEARER_TOKEN` | Optional static bearer token with the `orca` scope for this server’s public `/mcp` resource. |
 | `ORCA_MCP_ORCA_BIN` | Absolute path to the `orca` CLI binary. Auto-detected on macOS and Linux (including `~/.local/bin/orca`) when omitted. |
 | `ORCA_MCP_HOME` | Absolute home directory override passed to child processes. |
 | `ORCA_MCP_PROFILE` | Absolute `ORCA_USER_DATA_PATH` override for custom Orca profiles. |
@@ -116,6 +116,10 @@ node dist/index.js
 ```
 
 The HTTP server exposes `/healthz` (unauthenticated), RFC 9728 / RFC 8414 OAuth 2.1 metadata, Dynamic Client Registration (`/register`), a single-owner approval page (`/authorize`), token exchange and refresh (`/token`, persisted to `$ORCA_MCP_STATE_DIR/oauth.json` with mode `0600`), and the stateless Streamable HTTP MCP endpoint at `/mcp`.
+
+OAuth clients use the `resource` URL in protected resource metadata and the `orca` scope. Authorization defaults to those values when they are omitted. Token exchange and refresh inherit the grant resource when `resource` is omitted. Refresh inherits the approved scopes when `scope` is omitted and accepts only supported scopes from that grant.
+
+Clients with tokens issued before resource and scope binding was enforced must start a new authorization and get owner approval. Those records cannot establish what the owner approved. Changing the public `/mcp` URL also requires fresh approval for OAuth clients. The static bearer token configured by the operator applies to the current public `/mcp` URL.
 
 ## Development and verification
 
