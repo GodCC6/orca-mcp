@@ -329,7 +329,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
   }
 
   private checkRequestedResource(resource: URL | undefined, expected: string): void {
-    if (resource !== undefined && resource.href !== expected) {
+    if (resource !== undefined && resource.href !== expected && resource.href !== `${expected}/`) {
       throw new InvalidTargetError('Requested resource does not match the Orca MCP grant.');
     }
   }

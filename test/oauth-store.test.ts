@@ -93,7 +93,7 @@ describe('OAuth state file', () => {
   async function bootServer() {
     server = await startHttpServer(
       { home: stateDir, stateDir, orcaBin: undefined, env: { HOME: stateDir, USER: 'tester', PATH: '/usr/bin:/bin', TMPDIR: tmpdir() } },
-      { host: '127.0.0.1', port: 0, publicUrl: new URL(RESOURCE), ownerPassphrase: OWNER_PASSPHRASE },
+      { host: '127.0.0.1', port: 0, publicUrl: new URL('/', RESOURCE), ownerPassphrase: OWNER_PASSPHRASE },
       new AbortController().signal,
     );
     const address = server.address();

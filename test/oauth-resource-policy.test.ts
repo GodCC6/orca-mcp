@@ -78,16 +78,16 @@ describe('OAuth resource and scope policy', () => {
     return { grant_type: 'authorization_code', code, code_verifier: verifier, redirect_uri: REDIRECT_URI };
   }
 
-  it('approves, exchanges, refreshes, and serves tools for the advertised resource and scope', async () => {
+  it.each([RESOURCE, `${RESOURCE}/`])('binds authorize, exchange, and refresh to the advertised resource for %s', async (requested) => {
     const metadata = await fetch(`${server.baseUrl}/.well-known/oauth-protected-resource/mcp`);
     expect(metadata.status).toBe(200);
     expect(await metadata.json()).toMatchObject({ resource: RESOURCE, scopes_supported: ['orca'] });
-    const code = await approve({ resource: RESOURCE, scope: 'orca' });
-    const issued = await tokenPair(await server.token({ ...code, resource: RESOURCE }));
+    const code = await approve({ resource: requested, scope: 'orca' });
+    const issued = await tokenPair(await server.token({ ...code, resource: requested }));
     await expectTools(await server.listTools(issued.access_token));
 
     const rotated = await tokenPair(await server.token({
-      grant_type: 'refresh_token', refresh_token: issued.refresh_token, resource: RESOURCE, scope: 'orca',
+      grant_type: 'refresh_token', refresh_token: issued.refresh_token, resource: requested, scope: 'orca',
     }));
     await expectTools(await server.listTools(rotated.access_token));
     const state: unknown = JSON.parse(await readFile(storePath, 'utf8'));
