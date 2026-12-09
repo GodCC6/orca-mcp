@@ -90,7 +90,9 @@ This repository includes a short routing skill at [`skills/orca-workflow/SKILL.m
 
 Tests with Orca MCP 0.3.0 on 2026-12-09 showed the same limitation in both clients. Even with the remote server connected, Gemini can load `orca-workflow` automatically and skip the Orca tools. For example, it may answer a question about open pull requests from memory.
 
-To use Orca, invoke the `orca-workflow` skill directly in your chat prompt.
+To request the routing instructions, invoke `@orca-workflow`. If the remote tool is missing in Gemini for Mac, type `@Orca` in the message box, select **Orca** under **Connected apps** (关联的应用), and resend your request. The skill and the connected app appear as separate suggestions.
+
+To verify the connection, ask Gemini to call `orca_bots`. In the 2026-12-09 Mac test, `client:list_mcp` returned `servers: []` in the same turn that `orca_bots` succeeded. You can confirm a call in the [MCP request log](#diagnose-a-missing-tool-call).
 
 ## Security and trust model
 

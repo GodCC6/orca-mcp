@@ -7,6 +7,12 @@ description: Use the connected Orca MCP for local and paired-host development, s
 
 Route local and paired-host dev work through the connected Orca MCP (`orca_*` tools) to avoid permission popups and unnecessary relays.
 
+## Find the remote tool in Gemini
+
+Use the `orca_*` tool for the task if it is already available. Otherwise, search the current turn's connected-app tools for Orca and load the matching tool by its advertised full name. For a connection check, call the read-only `orca_bots` tool. An empty `servers` array from `client:list_mcp` can occur even when remote Orca calls succeed.
+
+If tool discovery cannot find the Orca tool, pause the Orca operation. Tell the user the tool is unavailable in this turn. Ask them to type `@Orca`, select **Orca** under **Connected apps** (关联的应用), and resend their request. Keep the pending operation on Orca rather than falling back to `client:run_command` or standalone Git. If an actual Orca call returns an error, report that error.
+
 ## Rules
 
 - **Never use `client:run_command` or standalone Git when Orca MCP is connected**: Run all shell commands, `git`, `gh` (PRs/issues), builds, tests, and host file operations via `orca_exec`, `orca_read_file`, `orca_write_file`, and `orca_list_dir` to avoid network and permission popups.
