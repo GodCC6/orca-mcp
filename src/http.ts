@@ -1,22 +1,29 @@
-import type { IncomingMessage, Server, ServerResponse } from 'node:http';
+import type { Server } from 'node:http';
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelcontextprotocol/sdk/server/auth/router.js';
-import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
-import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
+import { hostHeaderValidation } from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import express from 'express';
+import type { ErrorRequestHandler, Request, Response } from 'express';
 import { ToolError } from './execution.js';
 import { OwnerOAuthProvider } from './oauth.js';
 import type { Config } from './orca.js';
 import { createServer } from './server.js';
 
-type JsonResponse = ServerResponse & {
-  status(code: number): JsonResponse;
-  json(body: unknown): void;
-};
+// Zod allows 1,048,576 code points. An astral code point can take 12 bytes as
+// two JSON escapes. Leave 1 MiB for the remaining arguments and RPC envelope.
+const MCP_BODY_LIMIT = 13 * 1024 * 1024;
 
-type McpRequest = IncomingMessage & {
-  body?: unknown;
-  auth?: AuthInfo;
+const mcpBodyError: ErrorRequestHandler = (error: unknown, _req, res, next) => {
+  if (error instanceof Error && 'type' in error && error.type === 'entity.too.large') {
+    res.status(413).json({
+      jsonrpc: '2.0',
+      error: { code: -32000, message: `Payload Too Large: Request body must not exceed ${MCP_BODY_LIMIT} bytes` },
+      id: null,
+    });
+    return;
+  }
+  next(error);
 };
 
 export type HttpConfig = {
@@ -85,7 +92,8 @@ export function httpConfigFromEnvironment(env: NodeJS.ProcessEnv = process.env):
 
 export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: AbortSignal) {
   const allowedHosts = [...new Set([httpConfig.host, '127.0.0.1', 'localhost', httpConfig.publicUrl.hostname])];
-  const app = createMcpExpressApp({ host: httpConfig.host, allowedHosts });
+  const app = express();
+  app.use(hostHeaderValidation(allowedHosts));
   app.set('trust proxy', 1);
 
   const issuerUrl = new URL('/', httpConfig.publicUrl);
@@ -97,7 +105,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
     staticClient: httpConfig.staticClient,
   });
 
-  app.get('/healthz', (_req: IncomingMessage, res: JsonResponse) => {
+  app.get('/healthz', (_req, res) => {
     res.json({
       ok: true,
       service: 'orca-local-mcp',
@@ -115,7 +123,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
     clientRegistrationOptions: { clientSecretExpirySeconds: 0 },
   }));
 
-  app.get('/.well-known/oauth-protected-resource', (_req: IncomingMessage, res: JsonResponse) => {
+  app.get('/.well-known/oauth-protected-resource', (_req, res) => {
     res.json({
       resource: mcpUrl.href,
       authorization_servers: [issuerUrl.href],
@@ -124,7 +132,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
     });
   });
 
-  app.post('/oauth/approve', (req: IncomingMessage, res: ServerResponse) => {
+  app.post('/oauth/approve', (req, res) => {
     void provider.handleApprove(req, res);
   });
 
@@ -133,10 +141,11 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl),
   });
 
-  app.post('/mcp', bearerAuth, async (req: McpRequest, res: JsonResponse) => {
+  app.post('/mcp', bearerAuth, express.json({ limit: MCP_BODY_LIMIT }), mcpBodyError, async (req: Request, res: Response) => {
     const server = createServer(config, shutdown);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
+      maxRequestBodySize: MCP_BODY_LIMIT,
     });
     let closed = false;
     const cleanup = () => {
@@ -161,7 +170,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
     }
   });
 
-  app.get('/mcp', bearerAuth, (_req: IncomingMessage, res: JsonResponse) => {
+  app.get('/mcp', bearerAuth, (_req, res) => {
     res.setHeader('Allow', 'POST');
     res.status(405).json({
       jsonrpc: '2.0',
@@ -170,7 +179,7 @@ export function createHttpApp(config: Config, httpConfig: HttpConfig, shutdown: 
     });
   });
 
-  app.delete('/mcp', bearerAuth, (_req: IncomingMessage, res: JsonResponse) => {
+  app.delete('/mcp', bearerAuth, (_req, res) => {
     res.setHeader('Allow', 'POST');
     res.status(405).json({
       jsonrpc: '2.0',
