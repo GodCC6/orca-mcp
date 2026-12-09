@@ -23,6 +23,9 @@ import { z } from 'zod';
 const ACCESS_TOKEN_TTL_SEC = 24 * 60 * 60;
 const REFRESH_TOKEN_TTL_SEC = 90 * 24 * 60 * 60;
 const PENDING_AUTH_TTL_MS = 5 * 60 * 1000;
+const APPROVAL_FAILURE_WINDOW_MS = 5 * 60 * 1000;
+const APPROVAL_FAILURE_LIMIT = 5;
+const APPROVAL_COOLDOWN_MS = 60 * 1000;
 const AUTH_CODE_TTL_MS = 2 * 60 * 1000;
 const MAX_FORM_BYTES = 16 * 1024;
 export const ORCA_SCOPE = 'orca';
@@ -100,6 +103,10 @@ type PendingAuthorization = {
   params: Omit<AuthorizationParams, 'resource' | 'scopes'> & Grant;
   expiresAt: number;
 };
+
+type ApprovalAttempts =
+  | { kind: 'counting'; failures: number; expiresAt: number }
+  | { kind: 'cooldown'; expiresAt: number };
 
 type AuthCodeRecord = Grant & {
   clientId: string;
@@ -184,6 +191,13 @@ function renderApprovalPage(pending: PendingAuthorization, errorMessage?: string
 </html>`;
 }
 
+function sendApprovalCooldown(res: ServerResponse, remainingMs: number): void {
+  res.statusCode = 429;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Retry-After', Math.ceil(remainingMs / 1000).toString());
+  res.end('Too many failed approval attempts. Try again after the cooldown.');
+}
+
 async function readFormBody(req: IncomingMessage): Promise<URLSearchParams> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -210,6 +224,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
   private writeChain: Promise<void> = Promise.resolve();
   private readonly pendingAuths = new Map<string, PendingAuthorization>();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
+  private approvalAttempts?: ApprovalAttempts;
 
   constructor(options: OwnerOAuthOptions) {
     this.storePath = join(options.stateDir, 'oauth.json');
@@ -242,8 +257,8 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     await this.loadPromise;
   }
 
-  private pruneEphemeral(): void {
-    const now = Date.now();
+  private pruneEphemeral(now = Date.now()): void {
+    if (this.approvalAttempts && this.approvalAttempts.expiresAt <= now) this.approvalAttempts = undefined;
     for (const [id, pending] of this.pendingAuths) {
       if (pending.expiresAt <= now) this.pendingAuths.delete(id);
     }
@@ -343,7 +358,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
   }
 
   async handleApprove(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    this.pruneEphemeral();
+    res.setHeader('Cache-Control', 'no-store');
     let form: URLSearchParams;
     try {
       form = await readFormBody(req);
@@ -357,7 +372,8 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     const pendingId = form.get('pending_id') ?? '';
     const csrf = form.get('csrf') ?? '';
     const decision = form.get('decision') ?? '';
-    const passphrase = form.get('passphrase') ?? '';
+    const now = Date.now();
+    this.pruneEphemeral(now);
     const pending = this.pendingAuths.get(pendingId);
 
     if (!pending || !safeEqual(csrf, pending.csrf)) {
@@ -379,14 +395,32 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       return;
     }
 
+    const attempts = this.approvalAttempts;
+    if (attempts?.kind === 'cooldown') {
+      sendApprovalCooldown(res, attempts.expiresAt - now);
+      return;
+    }
+
+    const passphrase = form.get('passphrase') ?? '';
     if (!passphrase || !safeEqual(passphrase, this.ownerPassphrase)) {
+      const failures = (attempts?.failures ?? 0) + 1;
+      if (failures >= APPROVAL_FAILURE_LIMIT) {
+        this.approvalAttempts = { kind: 'cooldown', expiresAt: now + APPROVAL_COOLDOWN_MS };
+        sendApprovalCooldown(res, APPROVAL_COOLDOWN_MS);
+        return;
+      }
+      this.approvalAttempts = {
+        kind: 'counting',
+        failures,
+        expiresAt: attempts?.expiresAt ?? now + APPROVAL_FAILURE_WINDOW_MS,
+      };
       res.statusCode = 403;
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-store');
       res.end(renderApprovalPage(pending, 'Invalid owner passphrase.'));
       return;
     }
 
+    this.approvalAttempts = undefined;
     this.pendingAuths.delete(pendingId);
     const code = randomBytes(32).toString('base64url');
     this.authCodes.set(code, {
@@ -395,7 +429,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       redirectUri: pending.params.redirectUri,
       scopes: pending.params.scopes,
       resource: pending.params.resource,
-      expiresAt: Date.now() + AUTH_CODE_TTL_MS,
+      expiresAt: now + AUTH_CODE_TTL_MS,
     });
 
     const target = new URL(pending.params.redirectUri);

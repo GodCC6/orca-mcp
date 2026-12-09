@@ -121,6 +121,10 @@ OAuth clients use the `resource` URL in protected resource metadata and the `orc
 
 Clients with tokens issued before resource and scope binding was enforced must start a new authorization and get owner approval. Those records cannot establish what the owner approved. Changing the public `/mcp` URL also requires fresh approval for OAuth clients. The static bearer token configured by the operator applies to the current public `/mcp` URL.
 
+The approval endpoint counts failed passphrase checks for the owner across all pending forms in one server process. The first failure starts a five-minute window. The first four failures return `403`. A fifth failure in the window starts a 60-second cooldown. The endpoint returns `429` and a `Retry-After` header in seconds on the fifth failure and for approval submissions during the cooldown. A successful approval clears the failure count. Pending forms expire after five minutes, and you can deny a valid request during cooldown.
+
+The approval limit applies behind the HTTPS tunnel or reverse proxy regardless of the client address or forwarding headers. Retry counts and pending forms are held in memory and reset when the server restarts. Keep approval request bodies out of proxy logs.
+
 ## Development and verification
 
 ```sh
