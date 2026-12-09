@@ -10,6 +10,7 @@
   "files": [
     "dist",
     "skills",
+    "mcp.config.example.json",
     "README.md",
     "LICENSE"
   ],
@@ -27,6 +28,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "prepack": "rm -rf dist && npm run build && node --check dist/index.js",
     "start": "node dist/index.js",
     "test": "vitest run",
     "check": "tsc -p tsconfig.json --noEmit && tsc -p test/tsconfig.json --noEmit"

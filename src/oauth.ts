@@ -1,58 +1,123 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
-import { InvalidGrantError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import {
+  InvalidGrantError,
+  InvalidScopeError,
+  InvalidTargetError,
+  InvalidTokenError,
+  ServerError,
+} from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { AuthorizationParams, OAuthServerProvider } from '@modelcontextprotocol/sdk/server/auth/provider.js';
 import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
-import type {
-  OAuthClientInformationFull,
-  OAuthTokenRevocationRequest,
-  OAuthTokens,
+import {
+  OAuthClientInformationFullSchema,
+  type OAuthClientInformationFull,
+  type OAuthTokenRevocationRequest,
+  type OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
+import { z } from 'zod';
 
 const ACCESS_TOKEN_TTL_SEC = 24 * 60 * 60;
 const REFRESH_TOKEN_TTL_SEC = 90 * 24 * 60 * 60;
 const PENDING_AUTH_TTL_MS = 5 * 60 * 1000;
+const APPROVAL_FAILURE_WINDOW_MS = 5 * 60 * 1000;
+const APPROVAL_FAILURE_LIMIT = 5;
+const APPROVAL_COOLDOWN_MS = 60 * 1000;
 const AUTH_CODE_TTL_MS = 2 * 60 * 1000;
 const MAX_FORM_BYTES = 16 * 1024;
-const DEFAULT_SCOPES = ['orca'];
+export const ORCA_SCOPE = 'orca';
+const GRANT_VERSION = 1;
 
-type StoredToken = {
-  token: string;
-  kind: 'access' | 'refresh';
-  clientId: string;
-  scopes: string[];
-  expiresAt: number;
-  resource?: string;
+type Grant = {
+  resource: string;
+  scopes: (typeof ORCA_SCOPE)[];
 };
 
-type PersistedOAuthState = {
-  clients: Record<string, OAuthClientInformationFull>;
-  tokens: Record<string, StoredToken>;
-};
+function grantScopes(requested: string[], approved: string[] = [ORCA_SCOPE]): Grant['scopes'] {
+  const scopes = [...new Set(requested)];
+  if (!scopes.every(scope => scope === ORCA_SCOPE) || !scopes.every(scope => approved.includes(scope))) {
+    throw new InvalidScopeError('Requested scope is unsupported or was not approved.');
+  }
+  return scopes;
+}
+
+const storedTokenSchema = z.object({
+  token: z.string(),
+  kind: z.enum(['access', 'refresh']),
+  clientId: z.string(),
+  scopes: z.array(z.string()),
+  expiresAt: z.number(),
+  resource: z.url().optional(),
+  grantVersion: z.literal(GRANT_VERSION).optional(),
+});
+
+const persistedOAuthStateSchema = z.object({
+  clients: z.record(z.string(), OAuthClientInformationFullSchema.loose()),
+  tokens: z.record(z.string(), storedTokenSchema),
+}).refine(({ clients, tokens }) =>
+  Object.entries(clients).every(([id, client]) => id === client.client_id) &&
+  Object.entries(tokens).every(([token, record]) => token === record.token),
+);
+
+type PersistedOAuthState = z.infer<typeof persistedOAuthStateSchema>;
+
+function isMissingFile(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
+async function readOAuthState(path: string): Promise<PersistedOAuthState> {
+  let raw: Buffer;
+  try {
+    raw = await readFile(path);
+  } catch (error) {
+    if (isMissingFile(error)) {
+      try {
+        await lstat(path);
+      } catch (lookupError) {
+        if (isMissingFile(lookupError)) return { clients: {}, tokens: {} };
+      }
+    }
+    throw new ServerError('Could not read OAuth state file oauth.json.');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+  } catch {
+    throw new ServerError('Could not parse OAuth state file oauth.json.');
+  }
+  const result = persistedOAuthStateSchema.safeParse(parsed);
+  if (!result.success) {
+    throw new ServerError('Could not validate OAuth state file oauth.json.');
+  }
+  return result.data;
+}
 
 type PendingAuthorization = {
   id: string;
   csrf: string;
   client: OAuthClientInformationFull;
-  params: AuthorizationParams;
+  params: Omit<AuthorizationParams, 'resource' | 'scopes'> & Grant;
   expiresAt: number;
 };
 
-type AuthCodeRecord = {
-  code: string;
+type ApprovalAttempts =
+  | { kind: 'counting'; failures: number; expiresAt: number }
+  | { kind: 'cooldown'; expiresAt: number };
+
+type AuthCodeRecord = Grant & {
   clientId: string;
   codeChallenge: string;
   redirectUri: string;
-  scopes: string[];
-  resource?: URL;
   expiresAt: number;
 };
 
 export type OwnerOAuthOptions = {
   stateDir: string;
+  resource: URL;
   ownerPassphrase: string;
   staticBearerToken?: string;
   staticClient?: {
@@ -82,7 +147,8 @@ function escapeHtml(value: string): string {
 function renderApprovalPage(pending: PendingAuthorization, errorMessage?: string): string {
   const clientName = escapeHtml(pending.client.client_name ?? pending.client.client_id);
   const redirectUri = escapeHtml(pending.params.redirectUri);
-  const scopes = escapeHtml((pending.params.scopes?.length ? pending.params.scopes : DEFAULT_SCOPES).join(' '));
+  const scopes = escapeHtml(pending.params.scopes.join(' '));
+  const resource = escapeHtml(pending.params.resource);
   const errorBanner = errorMessage
     ? `<p style="color:#b91c1c;background:#fef2f2;border:1px solid #fecaca;padding:10px 12px;border-radius:8px;margin:0 0 16px;">${escapeHtml(errorMessage)}</p>`
     : '';
@@ -97,7 +163,7 @@ function renderApprovalPage(pending: PendingAuthorization, errorMessage?: string
   <main style="max-width:440px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:24px;box-shadow:0 4px 16px rgba(15,23,42,0.06);">
     <h1 style="font-size:20px;margin:0 0 12px;">Authorize Orca MCP</h1>
     <p style="font-size:14px;color:#334155;margin:0 0 16px;">
-      Client <strong>${clientName}</strong> is requesting access to your Orca MCP server (scopes: <code>${scopes}</code>).
+      Client <strong>${clientName}</strong> is requesting access to <code>${resource}</code> (scopes: <code>${scopes}</code>).
     </p>
     <p style="font-size:12px;color:#64748b;word-break:break-all;margin:0 0 20px;">
       Redirect URI: <code>${redirectUri}</code>
@@ -125,6 +191,13 @@ function renderApprovalPage(pending: PendingAuthorization, errorMessage?: string
 </html>`;
 }
 
+function sendApprovalCooldown(res: ServerResponse, remainingMs: number): void {
+  res.statusCode = 429;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Retry-After', Math.ceil(remainingMs / 1000).toString());
+  res.end('Too many failed approval attempts. Try again after the cooldown.');
+}
+
 async function readFormBody(req: IncomingMessage): Promise<URLSearchParams> {
   const chunks: Buffer[] = [];
   let total = 0;
@@ -141,6 +214,7 @@ async function readFormBody(req: IncomingMessage): Promise<URLSearchParams> {
 
 export class OwnerOAuthProvider implements OAuthServerProvider {
   private readonly storePath: string;
+  private readonly resource: string;
   private readonly ownerPassphrase: string;
   private readonly staticBearerToken?: string;
   private readonly staticClient?: OAuthClientInformationFull;
@@ -150,9 +224,11 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
   private writeChain: Promise<void> = Promise.resolve();
   private readonly pendingAuths = new Map<string, PendingAuthorization>();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
+  private approvalAttempts?: ApprovalAttempts;
 
   constructor(options: OwnerOAuthOptions) {
     this.storePath = join(options.stateDir, 'oauth.json');
+    this.resource = options.resource.href;
     this.ownerPassphrase = options.ownerPassphrase;
     this.staticBearerToken = options.staticBearerToken;
     if (options.staticClient) {
@@ -172,34 +248,17 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     if (this.loaded) return;
     if (!this.loadPromise) {
       this.loadPromise = (async () => {
-        try {
-          const raw = await readFile(this.storePath, 'utf8');
-          const parsed = JSON.parse(raw) as Partial<PersistedOAuthState>;
-          this.state = {
-            clients: parsed.clients && typeof parsed.clients === 'object' ? parsed.clients : {},
-            tokens: parsed.tokens && typeof parsed.tokens === 'object' ? parsed.tokens : {},
-          };
-          this.pruneExpiredTokens();
-        } catch {
-          this.state = { clients: {}, tokens: {} };
-        }
+        this.state = await readOAuthState(this.storePath);
         this.loaded = true;
-      })();
+      })().finally(() => {
+        this.loadPromise = undefined;
+      });
     }
     await this.loadPromise;
   }
 
-  private pruneExpiredTokens(): void {
-    const now = Math.floor(Date.now() / 1000);
-    for (const [token, record] of Object.entries(this.state.tokens)) {
-      if (record.expiresAt <= now) {
-        delete this.state.tokens[token];
-      }
-    }
-  }
-
-  private pruneEphemeral(): void {
-    const now = Date.now();
+  private pruneEphemeral(now = Date.now()): void {
+    if (this.approvalAttempts && this.approvalAttempts.expiresAt <= now) this.approvalAttempts = undefined;
     for (const [id, pending] of this.pendingAuths) {
       if (pending.expiresAt <= now) this.pendingAuths.delete(id);
     }
@@ -208,18 +267,43 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     }
   }
 
-  private async persist(): Promise<void> {
-    this.pruneExpiredTokens();
-    const payload = JSON.stringify(this.state, null, 2);
-    const dir = join(this.storePath, '..');
-    const tmpPath = `${this.storePath}.${randomBytes(6).toString('hex')}.tmp`;
-    this.writeChain = this.writeChain.then(async () => {
-      await mkdir(dir, { recursive: true, mode: 0o700 });
-      await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
-      await chmod(tmpPath, 0o600);
-      await rename(tmpPath, this.storePath);
+  private enqueueMutation<T>(mutate: () => Promise<T>): Promise<T> {
+    const operation = this.writeChain.then(async () => {
+      await this.ensureLoaded();
+      return await mutate();
     });
-    await this.writeChain;
+    this.writeChain = operation.then(() => undefined, () => undefined);
+    return operation;
+  }
+
+  private async commitState(state: PersistedOAuthState): Promise<void> {
+    const now = Math.floor(Date.now() / 1000);
+    const snapshot = {
+      clients: state.clients,
+      tokens: Object.fromEntries(Object.entries(state.tokens).filter(([, token]) => token.expiresAt > now)),
+    };
+    const payload = JSON.stringify(snapshot, null, 2);
+    const tmpPath = `${this.storePath}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+      await mkdir(dirname(this.storePath), { recursive: true, mode: 0o700 });
+      const file = await open(tmpPath, 'wx', 0o600);
+      try {
+        try {
+          await file.chmod(0o600);
+          await file.writeFile(payload, 'utf8');
+          await file.sync();
+        } finally {
+          await file.close();
+        }
+        await rename(tmpPath, this.storePath);
+      } catch (error) {
+        await rm(tmpPath, { force: true }).catch(() => {});
+        throw error;
+      }
+    } catch {
+      throw new ServerError('Could not write OAuth state file oauth.json.');
+    }
+    this.state = snapshot;
   }
 
   get clientsStore(): OAuthRegisteredClientsStore {
@@ -231,19 +315,23 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
         }
         return this.state.clients[clientId];
       },
-      registerClient: async (clientMetadata) => {
-        await this.ensureLoaded();
+      registerClient: clientMetadata => this.enqueueMutation(async () => {
         const clientId = `orca_${randomBytes(16).toString('hex')}`;
         const full: OAuthClientInformationFull = {
           ...clientMetadata,
           client_id: clientId,
           client_id_issued_at: Math.floor(Date.now() / 1000),
         };
-        this.state.clients[clientId] = full;
-        await this.persist();
+        await this.commitState({ ...this.state, clients: { ...this.state.clients, [clientId]: full } });
         return full;
-      },
+      }),
     };
+  }
+
+  private checkRequestedResource(resource: URL | undefined, expected: string): void {
+    if (resource !== undefined && resource.href !== expected && resource.href !== `${expected}/`) {
+      throw new InvalidTargetError('Requested resource does not match the Orca MCP grant.');
+    }
   }
 
   async authorize(
@@ -251,12 +339,15 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     params: AuthorizationParams,
     res: ServerResponse,
   ): Promise<void> {
+    this.checkRequestedResource(params.resource, this.resource);
+    const requestedScopes = params.scopes?.filter(Boolean);
+    const scopes = grantScopes(requestedScopes?.length ? requestedScopes : [ORCA_SCOPE]);
     this.pruneEphemeral();
     const pending: PendingAuthorization = {
       id: randomBytes(16).toString('hex'),
       csrf: randomBytes(16).toString('hex'),
       client,
-      params,
+      params: { ...params, scopes, resource: this.resource },
       expiresAt: Date.now() + PENDING_AUTH_TTL_MS,
     };
     this.pendingAuths.set(pending.id, pending);
@@ -267,7 +358,7 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
   }
 
   async handleApprove(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    this.pruneEphemeral();
+    res.setHeader('Cache-Control', 'no-store');
     let form: URLSearchParams;
     try {
       form = await readFormBody(req);
@@ -281,7 +372,8 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     const pendingId = form.get('pending_id') ?? '';
     const csrf = form.get('csrf') ?? '';
     const decision = form.get('decision') ?? '';
-    const passphrase = form.get('passphrase') ?? '';
+    const now = Date.now();
+    this.pruneEphemeral(now);
     const pending = this.pendingAuths.get(pendingId);
 
     if (!pending || !safeEqual(csrf, pending.csrf)) {
@@ -303,24 +395,41 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       return;
     }
 
+    const attempts = this.approvalAttempts;
+    if (attempts?.kind === 'cooldown') {
+      sendApprovalCooldown(res, attempts.expiresAt - now);
+      return;
+    }
+
+    const passphrase = form.get('passphrase') ?? '';
     if (!passphrase || !safeEqual(passphrase, this.ownerPassphrase)) {
+      const failures = (attempts?.failures ?? 0) + 1;
+      if (failures >= APPROVAL_FAILURE_LIMIT) {
+        this.approvalAttempts = { kind: 'cooldown', expiresAt: now + APPROVAL_COOLDOWN_MS };
+        sendApprovalCooldown(res, APPROVAL_COOLDOWN_MS);
+        return;
+      }
+      this.approvalAttempts = {
+        kind: 'counting',
+        failures,
+        expiresAt: attempts?.expiresAt ?? now + APPROVAL_FAILURE_WINDOW_MS,
+      };
       res.statusCode = 403;
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
-      res.setHeader('Cache-Control', 'no-store');
       res.end(renderApprovalPage(pending, 'Invalid owner passphrase.'));
       return;
     }
 
+    this.approvalAttempts = undefined;
     this.pendingAuths.delete(pendingId);
     const code = randomBytes(32).toString('base64url');
     this.authCodes.set(code, {
-      code,
       clientId: pending.client.client_id,
       codeChallenge: pending.params.codeChallenge,
       redirectUri: pending.params.redirectUri,
-      scopes: pending.params.scopes?.length ? pending.params.scopes : DEFAULT_SCOPES,
+      scopes: pending.params.scopes,
       resource: pending.params.resource,
-      expiresAt: Date.now() + AUTH_CODE_TTL_MS,
+      expiresAt: now + AUTH_CODE_TTL_MS,
     });
 
     const target = new URL(pending.params.redirectUri);
@@ -350,17 +459,20 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     redirectUri?: string,
     resource?: URL,
   ): Promise<OAuthTokens> {
-    await this.ensureLoaded();
-    this.pruneEphemeral();
-    const record = this.authCodes.get(authorizationCode);
-    if (!record || record.clientId !== client.client_id) {
-      throw new InvalidGrantError('Invalid or expired authorization code.');
-    }
-    if (redirectUri && record.redirectUri !== redirectUri) {
-      throw new InvalidGrantError('Redirect URI mismatch.');
-    }
-    this.authCodes.delete(authorizationCode);
-    return await this.issueTokenPair(client.client_id, record.scopes, resource ?? record.resource);
+    return await this.enqueueMutation(async () => {
+      this.pruneEphemeral();
+      const record = this.authCodes.get(authorizationCode);
+      if (!record || record.clientId !== client.client_id) {
+        throw new InvalidGrantError('Invalid or expired authorization code.');
+      }
+      if (redirectUri && record.redirectUri !== redirectUri) {
+        throw new InvalidGrantError('Redirect URI mismatch.');
+      }
+      this.checkRequestedResource(resource, record.resource);
+      const tokens = await this.issueTokenPair(client.client_id, record);
+      this.authCodes.delete(authorizationCode);
+      return tokens;
+    });
   }
 
   async exchangeRefreshToken(
@@ -369,41 +481,47 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     scopes?: string[],
     resource?: URL,
   ): Promise<OAuthTokens> {
-    await this.ensureLoaded();
-    this.pruneExpiredTokens();
-    const stored = this.state.tokens[refreshToken];
-    if (!stored || stored.kind !== 'refresh' || stored.clientId !== client.client_id) {
-      throw new InvalidGrantError('Invalid or expired refresh token.');
-    }
-    delete this.state.tokens[refreshToken];
-    const nextScopes = scopes?.length ? scopes : stored.scopes;
-    const nextResource = resource ?? (stored.resource ? new URL(stored.resource) : undefined);
-    return await this.issueTokenPair(client.client_id, nextScopes, nextResource);
+    return await this.enqueueMutation(async () => {
+      const stored = this.state.tokens[refreshToken];
+      if (!stored || stored.kind !== 'refresh' || stored.clientId !== client.client_id ||
+        stored.expiresAt <= Math.floor(Date.now() / 1000)) {
+        throw new InvalidGrantError('Invalid or expired refresh token.');
+      }
+      if (stored.grantVersion !== GRANT_VERSION || stored.resource !== this.resource) {
+        throw new InvalidGrantError('Refresh token requires fresh owner approval for this resource.');
+      }
+      this.checkRequestedResource(resource, stored.resource);
+      const requestedScopes = scopes?.length === 1 && scopes[0] === '' ? undefined : scopes;
+      const nextScopes = grantScopes(requestedScopes ?? stored.scopes, stored.scopes);
+      return await this.issueTokenPair(client.client_id, { scopes: nextScopes, resource: stored.resource }, refreshToken);
+    });
   }
 
-  private async issueTokenPair(clientId: string, scopes: string[], resource?: URL): Promise<OAuthTokens> {
+  private async issueTokenPair(
+    clientId: string,
+    { scopes, resource }: Grant,
+    previousRefreshToken?: string,
+  ): Promise<OAuthTokens> {
     const now = Math.floor(Date.now() / 1000);
     const accessToken = `orca_at_${randomBytes(32).toString('base64url')}`;
     const refreshToken = `orca_rt_${randomBytes(32).toString('base64url')}`;
-    const resourceStr = resource?.href;
+    const grant = { clientId, scopes, resource, grantVersion: GRANT_VERSION } as const;
+    const tokens = { ...this.state.tokens };
+    if (previousRefreshToken !== undefined) delete tokens[previousRefreshToken];
 
-    this.state.tokens[accessToken] = {
+    tokens[accessToken] = {
+      ...grant,
       token: accessToken,
       kind: 'access',
-      clientId,
-      scopes,
       expiresAt: now + ACCESS_TOKEN_TTL_SEC,
-      resource: resourceStr,
     };
-    this.state.tokens[refreshToken] = {
+    tokens[refreshToken] = {
+      ...grant,
       token: refreshToken,
       kind: 'refresh',
-      clientId,
-      scopes,
       expiresAt: now + REFRESH_TOKEN_TTL_SEC,
-      resource: resourceStr,
     };
-    await this.persist();
+    await this.commitState({ ...this.state, tokens });
     return {
       access_token: accessToken,
       token_type: 'bearer',
@@ -418,22 +536,25 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
       return {
         token,
         clientId: 'static-bearer',
-        scopes: DEFAULT_SCOPES,
+        scopes: [ORCA_SCOPE],
         expiresAt: Math.floor(Date.now() / 1000) + ACCESS_TOKEN_TTL_SEC,
+        resource: new URL(this.resource),
       };
     }
     await this.ensureLoaded();
-    this.pruneExpiredTokens();
     const stored = this.state.tokens[token];
-    if (!stored || stored.kind !== 'access') {
+    if (!stored || stored.kind !== 'access' || stored.expiresAt <= Math.floor(Date.now() / 1000)) {
       throw new InvalidTokenError('Invalid or expired access token.');
+    }
+    if (stored.grantVersion !== GRANT_VERSION || stored.resource !== this.resource) {
+      throw new InvalidTokenError('Token was not issued for this resource under the current approval policy.');
     }
     return {
       token: stored.token,
       clientId: stored.clientId,
-      scopes: stored.scopes,
+      scopes: stored.scopes.filter(scope => scope === ORCA_SCOPE),
       expiresAt: stored.expiresAt,
-      resource: stored.resource ? new URL(stored.resource) : undefined,
+      resource: new URL(stored.resource),
     };
   }
 
@@ -441,11 +562,12 @@ export class OwnerOAuthProvider implements OAuthServerProvider {
     client: OAuthClientInformationFull,
     request: OAuthTokenRevocationRequest,
   ): Promise<void> {
-    await this.ensureLoaded();
-    const stored = this.state.tokens[request.token];
-    if (stored && stored.clientId === client.client_id) {
-      delete this.state.tokens[request.token];
-      await this.persist();
-    }
+    await this.enqueueMutation(async () => {
+      const stored = this.state.tokens[request.token];
+      if (stored?.clientId !== client.client_id) return;
+      const tokens = { ...this.state.tokens };
+      delete tokens[request.token];
+      await this.commitState({ ...this.state, tokens });
+    });
   }
 }

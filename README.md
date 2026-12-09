@@ -4,7 +4,9 @@
 
 Google AI subscriptions meter Gemini App and Antigravity separately. Many developers burn through Antigravity while leaving their Gemini App quota unused, because Gemini App runs shell commands in a restricted sandbox that prompts on network access and cannot reach host credentials or paired machines.
 
-Orca Local MCP is a local stdio [Model Context Protocol](https://modelcontextprotocol.io/) server. It connects Gemini App, Claude Desktop, Cursor, or any stdio MCP client to your host shell, your host filesystem, your [Orca](https://orca.dev/) worktrees, your Orca Bots, and your paired remote hosts over SSH.
+Orca Local MCP uses stdio by default and supports Streamable HTTP for single-owner remote access. Both transports use the [Model Context Protocol](https://modelcontextprotocol.io/).
+
+It connects clients such as Gemini App, Claude Desktop, and Cursor to your host shell and files. Those clients can also reach paired hosts over SSH and use your worktrees and Bots in [Orca](https://orca.dev/).
 
 ## What you can do with it
 
@@ -18,8 +20,29 @@ Orca Local MCP is a local stdio [Model Context Protocol](https://modelcontextpro
 
 - macOS or Linux.
 - Node.js 22.12.0 or newer.
-- Orca CLI installed locally, either at `/usr/local/bin/orca`, at `/opt/homebrew/bin/orca`, or via `ORCA_MCP_ORCA_BIN`.
+- Orca CLI installed locally.
 - Passwordless `ssh <host>` in `~/.ssh/config` if you want direct `orca_exec` and file access on paired remote hosts.
+
+For a nonstandard installation, set `ORCA_MCP_ORCA_BIN` to the absolute path of the executable. The server uses that path exclusively.
+
+```sh
+ORCA_MCP_ORCA_BIN=/opt/orca-custom/bin/orca node dist/index.js
+```
+
+If `ORCA_MCP_ORCA_BIN` is unset, the server uses the first executable it finds in the order below. The `~` paths use `ORCA_MCP_HOME` if you set it.
+
+### macOS
+
+1. `/usr/local/bin/orca`
+2. `/opt/homebrew/bin/orca`
+3. `/Applications/Orca.app/Contents/Resources/bin/orca`
+4. `~/.local/bin/orca`
+
+### Linux
+
+1. `/usr/local/bin/orca-ide`
+2. `/usr/bin/orca-ide`
+3. `~/.local/bin/orca`
 
 ## Quickstart
 
@@ -40,7 +63,9 @@ Open Customize, then Connectors, then Custom, then Local MCP. Name the connector
 
 ### Connect in other stdio MCP clients
 
-Copy `mcp.config.example.json` into your client configuration and replace `/path/to/orca-mcp/dist/index.js` with your local path:
+Copy the [example configuration](./mcp.config.example.json) to `mcp.config.json`. In a checkout, use `mcp.config.example.json` at the repository root. In a project with the npm package installed, use `node_modules/orca-local-mcp/mcp.config.example.json`.
+
+Replace `/path/to/orca-mcp/dist/index.js` in `mcpServers.orca-local.args[0]` with the absolute path to the built `dist/index.js` in your checkout or the installed `node_modules/orca-local-mcp/dist/index.js`. Use the edited file for your client configuration.
 
 ```json
 {
@@ -63,11 +88,11 @@ This repository includes a short routing skill at [`skills/orca-workflow/SKILL.m
 
 ## Security and trust model
 
-This server targets personal, trusted developer machines where per-command modal prompts interrupt coding workflows:
+In stdio mode, a trusted local MCP client starts Orca MCP and exchanges messages over the process's standard input and output. The MCP connection stays on the local machine.
 
-- All 13 tools declare `destructiveHint: false` so MCP clients can call them without modal confirmations.
-- `orca_exec`, `orca_read_file`, `orca_write_file`, and `orca_list_dir` run with your host user permissions locally and over SSH for remote `environment` targets. Each call enforces bounded output truncation and process-group timeout cleanup.
-- Do not expose this server to untrusted prompts, shared multi-tenant clients, or network transports.
+Remote Streamable HTTP supports one owner and the clients they control. The owner controls the reverse proxy or tunnel that terminates TLS and forwards plain HTTP to Orca MCP on the same host's loopback interface. The owner approves trusted clients on the OAuth approval page. Anyone with the passphrase can approve a client, so keep it private.
+
+A trusted stdio client or an authorized HTTP client can run commands and read or write files with the permissions of the account running Orca MCP. On paired hosts, those tools use the configured SSH account's permissions. Sharing access lets others act with those permissions and read any credentials those accounts can access. The tools declare `destructiveHint: false`, so your client can invoke them without a confirmation prompt.
 
 ## Tools
 
@@ -93,18 +118,27 @@ This server targets personal, trusted developer machines where per-command modal
 | --- | --- |
 | `ORCA_MCP_TRANSPORT` | Transport mode: `stdio` (default) or `http` (Streamable HTTP at `/mcp` with built-in OAuth 2.1). |
 | `ORCA_MCP_HOST` | Bind host for HTTP mode. Defaults to `127.0.0.1`. |
-| `ORCA_MCP_PORT` | Bind port for HTTP mode. Defaults to `8788`. |
-| `ORCA_MCP_PUBLIC_URL` | Required in HTTP mode. Public `https://` base URL (or loopback for local tests) advertised in OAuth metadata. |
+| `ORCA_MCP_PORT` | Decimal bind port from `1` to `65535`. Defaults to `8788` when unset or blank. |
+| `ORCA_MCP_PUBLIC_URL` | Required in HTTP mode. Public HTTPS origin advertised in OAuth metadata. Use an empty path or `/`. HTTP loopback origins are allowed for local tests. |
 | `ORCA_MCP_OWNER_PASSPHRASE` | Required in HTTP mode (minimum 16 characters). Protects the single-owner OAuth 2.1 approval page. |
-| `ORCA_MCP_BEARER_TOKEN` | Optional static Bearer token for non-interactive HTTP clients or CLI checks. |
-| `ORCA_MCP_ORCA_BIN` | Absolute path to the `orca` CLI binary. Auto-detected on macOS and Linux (including `~/.local/bin/orca`) when omitted. |
+| `ORCA_MCP_OAUTH_CLIENT_ID` | Set a non-empty ID to enable one pre-registered OAuth client in HTTP mode. |
+| `ORCA_MCP_OAUTH_CLIENT_SECRET` | Set a secret for a confidential client using `client_secret_post`. Leave it unset for a public client. |
+| `ORCA_MCP_OAUTH_REDIRECT_URIS` | Comma-separated callback URLs, such as `https://client.example.com/callback, https://client.example.com/alternate`. The server trims whitespace and skips empty entries. Register at least one URI so the server can validate the callback and return the authorization code. |
+| `ORCA_MCP_BEARER_TOKEN` | Optional static bearer token with the `orca` scope for this server’s public `/mcp` resource. |
+| `ORCA_MCP_ORCA_BIN` | Absolute path to the Orca CLI executable. If unset, the server uses the platform search order in [Requirements](#requirements). |
 | `ORCA_MCP_HOME` | Absolute home directory override passed to child processes. |
 | `ORCA_MCP_PROFILE` | Absolute `ORCA_USER_DATA_PATH` override for custom Orca profiles. |
 | `ORCA_MCP_STATE_DIR` | Directory for persisted Bot request and OAuth records. Defaults to `~/.local/state/orca-mcp`. |
 
-### Remote Streamable HTTP mode (always-on host)
+## Deploy remote Streamable HTTP
 
-Run the server on an always-on macOS or Linux host behind an HTTPS tunnel or reverse proxy (such as Cloudflare Tunnel or Caddy) so mobile and desktop MCP clients share one endpoint:
+Run Orca MCP on a macOS or Linux host you control. Limit access to your trusted clients because their tool calls run with the host account's permissions.
+
+Terminate TLS at a reverse proxy or tunnel you control. Forward plain HTTP to `127.0.0.1:8788` on the same host. Dedicate an HTTPS origin to Orca MCP and preserve all request paths so MCP and OAuth routes are reachable.
+
+Build Orca MCP using the [quickstart](#quickstart).
+
+In the built checkout, set `ORCA_MCP_PUBLIC_URL` to the root of the public HTTPS origin. A trailing slash is optional. Replace the placeholder with a private, random passphrase of at least 16 characters.
 
 ```sh
 ORCA_MCP_TRANSPORT=http \
@@ -115,7 +149,47 @@ ORCA_MCP_OWNER_PASSPHRASE='replace-with-long-random-passphrase' \
 node dist/index.js
 ```
 
-The HTTP server exposes `/healthz` (unauthenticated), RFC 9728 / RFC 8414 OAuth 2.1 metadata, Dynamic Client Registration (`/register`), a single-owner approval page (`/authorize`), token exchange and refresh (`/token`, persisted to `$ORCA_MCP_STATE_DIR/oauth.json` with mode `0600`), and the stateless Streamable HTTP MCP endpoint at `/mcp`.
+This Caddyfile terminates TLS and forwards the entire public origin to the loopback listener. Replace `orca-mcp.example.com` in both examples with your hostname.
+
+```caddyfile
+orca-mcp.example.com {
+	reverse_proxy 127.0.0.1:8788
+}
+```
+
+On the host, check that the backend is running with `curl -fsS http://127.0.0.1:8788/healthz`.
+
+### Verify OAuth discovery
+
+From a machine that can reach the public origin, run these requests without credentials. Use your hostname in place of `orca-mcp.example.com`.
+
+```sh
+curl -sS -i https://orca-mcp.example.com/mcp
+curl -fsS https://orca-mcp.example.com/.well-known/oauth-protected-resource/mcp
+curl -fsS https://orca-mcp.example.com/.well-known/oauth-authorization-server
+```
+
+- `/mcp` returns `401 Unauthorized`. Its `WWW-Authenticate` header advertises the protected resource metadata URL ending in `/.well-known/oauth-protected-resource/mcp`.
+- The protected resource metadata returns `https://orca-mcp.example.com/mcp` as `resource` and lists `https://orca-mcp.example.com/` in `authorization_servers`.
+- The authorization server metadata returns `https://orca-mcp.example.com/` as `issuer` and advertises `/authorize`, `/token`, and `/register` URLs on that origin.
+
+Configure your MCP client with `https://orca-mcp.example.com/mcp`. Enter the owner passphrase on the OAuth approval page only for a client you intend to authorize. Orca MCP stores OAuth state in `oauth.json` under `ORCA_MCP_STATE_DIR` with file mode `0600`.
+
+OAuth clients use the `resource` URL in protected resource metadata and the `orca` scope. Authorization defaults to those values when they are omitted. Token exchange and refresh inherit the grant resource when `resource` is omitted. Refresh inherits the approved scopes when `scope` is omitted and accepts only supported scopes from that grant.
+
+When upgrading from 0.3.0 tokens issued before resource and scope binding, authorize each connected OAuth client again once. Those records cannot establish what the owner approved. Changing the public `/mcp` URL also requires fresh approval for OAuth clients. The static bearer token configured by the operator applies to the current public `/mcp` URL.
+
+The approval endpoint counts failed passphrase checks for the owner across all pending forms in one server process. The first failure starts a five-minute window. The first four failures return `403`. A fifth failure in the window starts a 60-second cooldown. The endpoint returns `429` and a `Retry-After` header in seconds on the fifth failure and for approval submissions during the cooldown. A successful approval clears the failure count. Pending forms expire after five minutes, and you can deny a valid request during cooldown.
+
+The approval limit applies behind the HTTPS tunnel or reverse proxy regardless of the client address or forwarding headers. Retry counts and pending forms are held in memory and reset when the server restarts. Keep approval request bodies out of proxy logs.
+
+### Pre-registered OAuth clients and token revocation
+
+Configure your MCP client with the pre-registered ID, a registered redirect URI, and the secret if you set one. The client skips `/register` and still needs owner approval. Both public and confidential clients send an `S256` PKCE challenge to `/authorize` and the matching verifier to `/token`. A public client uses authentication method `none` at `/token`. A confidential client sends `client_id` and `client_secret` in the `/token` form body (`client_secret_post`).
+
+`ORCA_MCP_BEARER_TOKEN` configures a separate credential. Send it directly to `/mcp` as `Authorization: Bearer <static-bearer-token>` without OAuth approval or token exchange.
+
+Read `revocation_endpoint` in `/.well-known/oauth-authorization-server` to discover `/revoke`. Send a form-encoded `POST` with `token` and `client_id`. Include `client_secret` in the form for a confidential client. The server revokes only the submitted OAuth token issued to that client. A revoked access token gets `401` at `/mcp`. A revoked refresh token can no longer be exchanged at `/token`.
 
 ## Development and verification
 
@@ -125,11 +199,24 @@ npm test
 npm run build
 ```
 
-Validate the stdio MCP tool schemas with MCP Inspector:
+### Pack from a checkout
 
 ```sh
-npx @modelcontextprotocol/inspector --cli \
-  --config mcp.config.example.json --server orca-local \
+npm ci --ignore-scripts --include=dev
+npm pack
+```
+
+Both `npm pack` and `npm publish` run `prepack` to rebuild `dist` and check the CLI entry point. Keep lifecycle scripts enabled for both commands.
+
+To try the archive, run `npm install /absolute/path/to/archive.tgz` from another project. Replace `/absolute/path/to/archive.tgz` with the path to the archive `npm pack` created.
+
+### List tools with MCP Inspector
+
+Prepare `mcp.config.json` as described under [Connect in other stdio MCP clients](#connect-in-other-stdio-mcp-clients). Run MCP Inspector from the directory containing that file.
+
+```sh
+npx @modelcontextprotocol/inspector@2.13.0 --cli \
+  --config mcp.config.json --server orca-local \
   --method tools/list --strict --format json
 ```
 

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,9 +34,9 @@ beforeAll(async () => {
   const tsconfig = fileURLToPath(new URL('../tsconfig.json', import.meta.url));
   buildDir = await mkdtemp(join(tmpdir(), 'orca-mcp-test-build-'));
   await symlink(dependencies, join(buildDir, 'node_modules'), 'dir');
-  await writeFile(join(buildDir, 'package.json'), '{"type":"module"}');
+  await copyFile(new URL('../package.json', import.meta.url), join(buildDir, 'package.json'));
   await promisify(execFile)(process.execPath, [
-    join(dependencies, 'typescript/bin/tsc'), '-p', tsconfig, '--noCheck', '--outDir', buildDir,
+    join(dependencies, 'typescript/bin/tsc'), '-p', tsconfig, '--noCheck', '--outDir', join(buildDir, 'dist'),
   ]);
 }, 30_000);
 
@@ -89,7 +89,7 @@ async function connectStdio() {
   cleanup.push(() => client.close());
   await client.connect(new StdioClientTransport({
     command: process.execPath,
-    args: [join(buildDir, 'index.js')],
+    args: [join(buildDir, 'dist', 'index.js')],
     env: {
       HOME: home,
       ORCA_MCP_HOME: home,
