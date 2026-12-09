@@ -191,6 +191,14 @@ Configure your MCP client with the pre-registered ID, a registered redirect URI,
 
 Read `revocation_endpoint` in `/.well-known/oauth-authorization-server` to discover `/revoke`. Send a form-encoded `POST` with `token` and `client_id`. Include `client_secret` in the form for a confidential client. The server revokes only the submitted OAuth token issued to that client. A revoked access token gets `401` at `/mcp`. A revoked refresh token can no longer be exchanged at `/token`.
 
+#### Browser and native client support
+
+Use a native Streamable HTTP client and connect to `/mcp` on the origin set by `ORCA_MCP_PUBLIC_URL`. Send `Authorization: Bearer <token>` with an OAuth access token or the static token set by `ORCA_MCP_BEARER_TOKEN`.
+
+A native client can open the `/authorize` page in your browser for owner approval. The native client sends the MCP requests using the access token it obtains after approval. A web app served from another origin cannot call `/mcp` directly. The server has no setting to enable cross-origin requests to `/mcp`.
+
+The server returns `Mcp-Session-Id` during initialization. The MCP SDK's Streamable HTTP client sends it with later requests. If you implement the transport yourself, send the same session ID on tool calls and their cancellation requests so the server can match them.
+
 ## Development and verification
 
 ```sh
