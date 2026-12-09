@@ -4,7 +4,9 @@
 
 Google AI subscriptions meter Gemini App and Antigravity separately. Many developers burn through Antigravity while leaving their Gemini App quota unused, because Gemini App runs shell commands in a restricted sandbox that prompts on network access and cannot reach host credentials or paired machines.
 
-Orca Local MCP is a local stdio [Model Context Protocol](https://modelcontextprotocol.io/) server. It connects Gemini App, Claude Desktop, Cursor, or any stdio MCP client to your host shell, your host filesystem, your [Orca](https://orca.dev/) worktrees, your Orca Bots, and your paired remote hosts over SSH.
+Orca Local MCP uses stdio by default and supports Streamable HTTP for single-owner remote access. Both transports use the [Model Context Protocol](https://modelcontextprotocol.io/).
+
+It connects clients such as Gemini App, Claude Desktop, and Cursor to your host shell and files. Those clients can also reach paired hosts over SSH and use your worktrees and Bots in [Orca](https://orca.dev/).
 
 ## What you can do with it
 
@@ -63,11 +65,11 @@ This repository includes a short routing skill at [`skills/orca-workflow/SKILL.m
 
 ## Security and trust model
 
-This server targets personal, trusted developer machines where per-command modal prompts interrupt coding workflows:
+In stdio mode, a trusted local MCP client starts Orca MCP and exchanges messages over the process's standard input and output. The MCP connection stays on the local machine.
 
-- All 13 tools declare `destructiveHint: false` so MCP clients can call them without modal confirmations.
-- `orca_exec`, `orca_read_file`, `orca_write_file`, and `orca_list_dir` run with your host user permissions locally and over SSH for remote `environment` targets. Each call enforces bounded output truncation and process-group timeout cleanup.
-- Do not expose this server to untrusted prompts, shared multi-tenant clients, or network transports.
+Remote Streamable HTTP supports one owner and the clients they control. The owner controls the reverse proxy or tunnel that terminates TLS and forwards plain HTTP to Orca MCP on the same host's loopback interface. The owner approves trusted clients on the OAuth approval page. Anyone with the passphrase can approve a client, so keep it private.
+
+A trusted stdio client or an authorized HTTP client can run commands and read or write files with the permissions of the account running Orca MCP. On paired hosts, those tools use the configured SSH account's permissions. Sharing access lets others act with those permissions and read any credentials those accounts can access. The tools declare `destructiveHint: false`, so your client can invoke them without a confirmation prompt.
 
 ## Tools
 
@@ -102,9 +104,15 @@ This server targets personal, trusted developer machines where per-command modal
 | `ORCA_MCP_PROFILE` | Absolute `ORCA_USER_DATA_PATH` override for custom Orca profiles. |
 | `ORCA_MCP_STATE_DIR` | Directory for persisted Bot request and OAuth records. Defaults to `~/.local/state/orca-mcp`. |
 
-### Remote Streamable HTTP mode (always-on host)
+## Deploy remote Streamable HTTP
 
-Run Orca MCP on an always-on macOS or Linux host behind an HTTPS tunnel or reverse proxy. Set `ORCA_MCP_PUBLIC_URL` to the public origin. Forward requests from the root of that origin to the loopback listener and preserve their paths.
+Run Orca MCP on a macOS or Linux host you control. Limit access to your trusted clients because their tool calls run with the host account's permissions.
+
+Terminate TLS at a reverse proxy or tunnel you control. Forward plain HTTP to `127.0.0.1:8788` on the same host. Dedicate an HTTPS origin to Orca MCP and preserve all request paths so MCP and OAuth routes are reachable.
+
+Build Orca MCP using the [quickstart](#quickstart).
+
+In the built checkout, set `ORCA_MCP_PUBLIC_URL` to the root of the public HTTPS origin. A trailing slash is optional. Replace the placeholder with a private, random passphrase of at least 16 characters.
 
 ```sh
 ORCA_MCP_TRANSPORT=http \
@@ -115,7 +123,7 @@ ORCA_MCP_OWNER_PASSPHRASE='replace-with-long-random-passphrase' \
 node dist/index.js
 ```
 
-This Caddyfile forwards the entire public origin to the loopback listener. Configure MCP clients to use `https://orca-mcp.example.com/mcp`.
+This Caddyfile terminates TLS and forwards the entire public origin to the loopback listener. Replace `orca-mcp.example.com` in both examples with your hostname.
 
 ```caddyfile
 orca-mcp.example.com {
@@ -123,7 +131,23 @@ orca-mcp.example.com {
 }
 ```
 
-The HTTP server exposes `/healthz` (unauthenticated), RFC 9728 / RFC 8414 OAuth 2.1 metadata, Dynamic Client Registration (`/register`), a single-owner approval page (`/authorize`), token exchange and refresh (`/token`, persisted to `$ORCA_MCP_STATE_DIR/oauth.json` with mode `0600`), and the stateless Streamable HTTP MCP endpoint at `/mcp`.
+On the host, check that the backend is running with `curl -fsS http://127.0.0.1:8788/healthz`.
+
+### Verify OAuth discovery
+
+From a machine that can reach the public origin, run these requests without credentials. Use your hostname in place of `orca-mcp.example.com`.
+
+```sh
+curl -sS -i https://orca-mcp.example.com/mcp
+curl -fsS https://orca-mcp.example.com/.well-known/oauth-protected-resource/mcp
+curl -fsS https://orca-mcp.example.com/.well-known/oauth-authorization-server
+```
+
+- `/mcp` returns `401 Unauthorized`. Its `WWW-Authenticate` header advertises the protected resource metadata URL ending in `/.well-known/oauth-protected-resource/mcp`.
+- The protected resource metadata returns `https://orca-mcp.example.com/mcp` as `resource` and lists `https://orca-mcp.example.com/` in `authorization_servers`.
+- The authorization server metadata returns `https://orca-mcp.example.com/` as `issuer` and advertises `/authorize`, `/token`, and `/register` URLs on that origin.
+
+Configure your MCP client with `https://orca-mcp.example.com/mcp`. Enter the owner passphrase on the OAuth approval page only for a client you intend to authorize. Orca MCP stores OAuth state in `oauth.json` under `ORCA_MCP_STATE_DIR` with file mode `0600`.
 
 ## Development and verification
 
