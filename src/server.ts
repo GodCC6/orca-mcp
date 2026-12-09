@@ -1,6 +1,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import packageMetadata from '../package.json' with { type: 'json' };
 import { botInspectOutput, botInspectView, botOutput, botProgress, botRequestId, BotRequests, inspectBot, listBots } from './bots.js';
 import { ToolError } from './execution.js';
 import { execHostCommand, execOutput, listDirOutput, listHostDir, readFileOutput, readHostFile, writeFileOutput, writeHostFile } from './host.js';
@@ -13,7 +14,6 @@ import {
 const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const localWrite = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const delegatedWrite = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
-const release = '0.3.0';
 
 const agent = z.object({
   orcaSessionId: z.string().optional(), kind: z.string(), agent: z.string().optional(),
@@ -48,7 +48,7 @@ function success(data: Record<string, unknown>): CallToolResult {
 }
 
 export function createServer(config: Config, shutdown: AbortSignal) {
-  const server = new McpServer({ name: 'orca-local-mcp', version: release }, {
+  const server = new McpServer({ name: 'orca-local-mcp', version: packageMetadata.version }, {
     instructions: 'Full host and paired-remote coding agent bridge for Orca. Use orca_exec, orca_read_file, orca_write_file, and orca_list_dir directly on local or paired remote hosts (pass environment such as "remote-host" for SSH). Use orca_bot_inspect for read-only Bot status and orca_bot_send / orca_bot_wait (waitMs <= 18000) to message Bots.',
   });
   const orca = new Orca(config);
