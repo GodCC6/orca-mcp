@@ -1,6 +1,6 @@
 {
   "name": "orca-local-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Turn your idle Gemini App quota into an Antigravity-grade coding agent, powered by Orca.",
   "license": "MIT",
   "type": "module",

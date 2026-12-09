@@ -5,10 +5,6 @@ import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { runCommand, ToolError } from './execution.js';
 
-const executableCandidates = process.platform === 'darwin'
-  ? ['/usr/local/bin/orca', '/opt/homebrew/bin/orca', '/Applications/Orca.app/Contents/Resources/bin/orca']
-  : ['/usr/local/bin/orca-ide', '/usr/bin/orca-ide'];
-
 export function checkNoNul(value: string): string {
   if (value.includes('\0')) throw new ToolError('invalid_input', 'NUL is not permitted.');
   return value;
@@ -93,8 +89,14 @@ export function configFromEnvironment() {
 
 export type Config = ReturnType<typeof configFromEnvironment>;
 
-async function resolveExecutable(override: string | undefined) {
-  for (const path of override ? [override] : executableCandidates) {
+function executableCandidates(home: string): readonly string[] {
+  return process.platform === 'darwin'
+    ? ['/usr/local/bin/orca', '/opt/homebrew/bin/orca', join(home, '.local', 'bin', 'orca'), '/Applications/Orca.app/Contents/Resources/bin/orca']
+    : ['/usr/local/bin/orca-ide', '/usr/bin/orca-ide', join(home, '.local', 'bin', 'orca')];
+}
+
+async function resolveExecutable(override: string | undefined, home: string) {
+  for (const path of override ? [override] : executableCandidates(home)) {
     try {
       await access(path, constants.X_OK);
       return path;
@@ -111,7 +113,7 @@ export class Orca {
   constructor(readonly config: Config) {}
 
   private async run(args: readonly string[], options: CliOptions = {}) {
-    const executable = await resolveExecutable(this.config.orcaBin);
+    const executable = await resolveExecutable(this.config.orcaBin, this.config.home);
     return await runCommand({
       executable, args, cwd: this.config.home, env: this.config.env,
       timeoutMs: options.timeoutMs ?? 8_000, maxBytes: 1024 * 1024,

@@ -13,7 +13,7 @@ import {
 const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const localWrite = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const delegatedWrite = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
-const release = '0.2.0';
+const release = '0.3.0';
 
 const agent = z.object({
   orcaSessionId: z.string().optional(), kind: z.string(), agent: z.string().optional(),
