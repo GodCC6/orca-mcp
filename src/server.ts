@@ -5,6 +5,7 @@ import packageMetadata from '../package.json' with { type: 'json' };
 import { botInspectOutput, botInspectView, botOutput, botProgress, botRequestId, BotRequests, inspectBot, listBots } from './bots.js';
 import { ToolError } from './execution.js';
 import { execHostCommand, execOutput, listDirOutput, listHostDir, readFileOutput, readHostFile, writeFileOutput, writeHostFile } from './host.js';
+import { classifyToolError, elapsedMs, logEvent } from './log.js';
 import { checkNoNul, cliWord, environmentSchema, Orca, sessionIdSchema } from './orca.js';
 import type { Config } from './orca.js';
 import {
@@ -49,7 +50,23 @@ function success(data: Record<string, unknown>): CallToolResult {
 
 type RunToolRequest = <T>(id: RequestId, signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>) => Promise<T>;
 
-export function createServer(config: Config, shutdown: AbortSignal, runToolRequest?: RunToolRequest) {
+/** Server-generated ids that tie a tool call to the request that carried it. */
+export type ToolTrace =
+  | { transport: 'stdio' }
+  | { transport: 'http'; requestId: string; callId?: string };
+
+export type ServerOptions = {
+  runToolRequest?: RunToolRequest;
+  trace?: (requestId: RequestId) => ToolTrace;
+};
+
+function resultExitCode(result: object): number | undefined {
+  if (!('exitCode' in result)) return undefined;
+  const { exitCode } = result;
+  return typeof exitCode === 'number' && Number.isInteger(exitCode) ? exitCode : undefined;
+}
+
+export function createServer(config: Config, shutdown: AbortSignal, options: ServerOptions = {}) {
   const server = new McpServer({ name: 'orca-local-mcp', version: packageMetadata.version }, {
     instructions: 'Full host and paired-remote coding agent bridge for Orca. Use orca_exec, orca_read_file, orca_write_file, and orca_list_dir directly on local or paired remote hosts (pass environment such as "remote-host" for SSH). Use orca_bot_inspect for read-only Bot status and orca_bot_send / orca_bot_wait (waitMs <= 18000) to message Bots.',
   });
@@ -65,15 +82,26 @@ export function createServer(config: Config, shutdown: AbortSignal, runToolReque
     handler: (args: z.output<z.ZodObject<I>>, signal: AbortSignal) => Promise<z.output<z.ZodObject<O>>>,
   ) {
     server.registerTool<z.ZodObject<O>, z.ZodObject<I>>(name, { description, inputSchema, outputSchema, annotations }, async (args, extra) => {
+      const trace = options.trace?.(extra.requestId) ?? { transport: 'stdio' };
+      const startedAt = performance.now();
+      logEvent({ event: 'tool_start', tool: name, ...trace });
       try {
         const signal = AbortSignal.any([extra.signal, shutdown]);
-        const result = runToolRequest
-          ? await runToolRequest(extra.requestId, signal, requestSignal => handler(args, requestSignal))
+        const result = options.runToolRequest
+          ? await options.runToolRequest(extra.requestId, signal, requestSignal => handler(args, requestSignal))
           : await handler(args, signal);
+        logEvent({
+          event: 'tool_end', tool: name, ...trace, outcome: 'ok',
+          exitCode: resultExitCode(result), durationMs: elapsedMs(startedAt),
+        });
         return success(result);
       } catch (error) {
         const code = error instanceof ToolError ? error.code : 'internal_error';
         const message = error instanceof ToolError ? error.message : 'The local operation failed.';
+        logEvent({
+          event: 'tool_end', tool: name, ...trace, outcome: 'error',
+          errorCode: classifyToolError(error), durationMs: elapsedMs(startedAt),
+        });
         const data = { error: { code, message } };
         return { content: [{ type: 'text', text: JSON.stringify(data) }], isError: true };
       }
