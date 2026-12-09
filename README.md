@@ -55,7 +55,7 @@ npm run build
 
 ### Connect in Gemini for Mac
 
-Open Customize, then Connectors, then Custom, then Local MCP. Name the connector `Orca`, and paste the absolute paths to `node` and `dist/index.js` into the command field:
+Open Customize, then Connectors, then Custom, then Local MCP. Name the connector `GodCC6 Orca MCP`, and paste the absolute paths to `node` and `dist/index.js` into the command field:
 
 ```text
 /opt/homebrew/bin/node /path/to/orca-mcp/dist/index.js

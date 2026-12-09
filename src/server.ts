@@ -68,7 +68,13 @@ function resultExitCode(result: object): number | undefined {
 }
 
 export function createServer(config: Config, shutdown: AbortSignal, options: ServerOptions = {}) {
-  const server = new McpServer({ name: 'orca-local-mcp', version: packageMetadata.version }, {
+  const server = new McpServer({
+    name: packageMetadata.name,
+    version: packageMetadata.version,
+    title: 'Orca Local MCP',
+    description: `Independent MCP connector for Orca, developed by ${packageMetadata.author}.`,
+    websiteUrl: packageMetadata.repository,
+  }, {
     instructions: 'Full host and paired-remote coding agent bridge for Orca. Use orca_exec, orca_read_file, orca_write_file, and orca_list_dir directly on local or paired remote hosts (pass environment such as "remote-host" for SSH). Use orca_bot_inspect for read-only Bot status and orca_bot_send / orca_bot_wait (waitMs <= 18000) to message Bots.',
   });
   const orca = new Orca(config);
